@@ -1,0 +1,18 @@
+# Gradle
+.gradle/
+build/
+local.properties
+
+# IDE
+.idea/
+*.iml
+
+# Screenshots
+screen*.png
+
+# APK files in patchApk (optional, uncomment if needed)
+# patchApk/*.apk
+
+# OS
+.DS_Store
+Thumbs.db

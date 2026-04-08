@@ -1,0 +1,189 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="16dp"
+    tools:context=".ui.MainActivity">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Xposed/LSPatch/Npatch Detection"
+        android:textSize="20sp"
+        android:textStyle="bold"
+        android:layout_gravity="center_horizontal"
+        android:layout_marginBottom="16dp"/>
+
+    <Button
+        android:id="@+id/btnCheck"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Run Detection"
+        android:layout_marginBottom="16dp"/>
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <!-- Detection Status -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Detection Status"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:textColor="#2196F3"/>
+
+            <TextView
+                android:id="@+id/tvDetectionStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textSize="14sp"
+                android:padding="8dp"
+                android:background="#F5F5F5"
+                android:layout_marginBottom="16dp"/>
+
+            <!-- PackageManager Signature -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="PackageManager Signature (May be Hooked)"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:textColor="#FF9800"/>
+
+            <TextView
+                android:id="@+id/tvPmSignature"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textSize="12sp"
+                android:fontFamily="monospace"
+                android:padding="8dp"
+                android:background="#FFF3E0"
+                android:layout_marginBottom="8dp"/>
+
+            <TextView
+                android:id="@+id/tvPmSubject"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textSize="12sp"
+                android:fontFamily="monospace"
+                android:padding="8dp"
+                android:background="#FFF3E0"
+                android:layout_marginBottom="16dp"/>
+
+            <!-- APK File Signature -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="APK File Signature (Direct Read - Not Hooked)"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:textColor="#4CAF50"/>
+
+            <TextView
+                android:id="@+id/tvApkSignature"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textSize="12sp"
+                android:fontFamily="monospace"
+                android:padding="8dp"
+                android:background="#E8F5E9"
+                android:layout_marginBottom="8dp"/>
+
+            <TextView
+                android:id="@+id/tvApkSubject"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textSize="12sp"
+                android:fontFamily="monospace"
+                android:padding="8dp"
+                android:background="#E8F5E9"
+                android:layout_marginBottom="16dp"/>
+
+            <!-- Signature Comparison -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Signature Comparison"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:textColor="#9C27B0"/>
+
+            <TextView
+                android:id="@+id/tvSignatureMatch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textSize="14sp"
+                android:padding="8dp"
+                android:background="#F3E5F5"
+                android:layout_marginBottom="16dp"/>
+
+            <!-- Patch Detection -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Patch Framework Detection"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:textColor="#F44336"/>
+
+            <TextView
+                android:id="@+id/tvPatchDetection"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textSize="12sp"
+                android:fontFamily="monospace"
+                android:padding="8dp"
+                android:background="#FFEBEE"
+                android:layout_marginBottom="16dp"/>
+
+            <!-- Original Signature from Config -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Original Signature from Patch Config"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:textColor="#00BCD4"/>
+
+            <TextView
+                android:id="@+id/tvOriginalSignature"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textSize="12sp"
+                android:fontFamily="monospace"
+                android:padding="8dp"
+                android:background="#E0F7FA"
+                android:layout_marginBottom="16dp"/>
+
+            <!-- Raw Config -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Patch Config (if exists)"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:textColor="#607D8B"/>
+
+            <TextView
+                android:id="@+id/tvConfigJson"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textSize="10sp"
+                android:fontFamily="monospace"
+                android:padding="8dp"
+                android:background="#ECEFF1"/>
+
+        </LinearLayout>
+    </ScrollView>
+
+</LinearLayout>
