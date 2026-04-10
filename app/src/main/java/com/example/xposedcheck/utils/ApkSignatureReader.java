@@ -5,11 +5,15 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.os.Build;
+import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.RandomAccessFile;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
 import java.security.MessageDigest;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
@@ -116,8 +120,91 @@ public class ApkSignatureReader {
             return result;
         }
 
-        // 获取V2签名（优先，这是真实签名）
-        String v2Hash = getV2V3SignatureFromApk(apkPath);
+        // CRITICAL: LSPatch sigBypassLevel=2 hooks ALL Java file APIs!
+        // File.length(), RandomAccessFile, FileInputStream, MappedByteBuffer, ParcelFileDescriptor
+        // ALL are hooked! Only shell commands (using kernel syscalls) can bypass Java hooks.
+        
+        // Step 1: Get real file size via shell (bypasses Java hooks)
+        long shellSize = getRealFileSizeFromShell(apkPath);
+        Log.i(TAG, "Real APK size from shell ls: " + shellSize);
+        
+        // Step 2: Get Java file size (may be hooked)
+        File apkFile = new File(apkPath);
+        long javaSize = apkFile.length();
+        Log.i(TAG, "File.length() size: " + javaSize);
+        
+        // Step 3: Detect LSPatch hook by comparing sizes
+        long rafSize = 0;
+        try {
+            RandomAccessFile raf = new RandomAccessFile(apkPath, "r");
+            rafSize = raf.length();
+            raf.close();
+        } catch (Exception e) {
+            Log.e(TAG, "Error getting RAF size", e);
+        }
+        Log.i(TAG, "RandomAccessFile.length() size: " + rafSize);
+
+        boolean isLSPatchHooked = (shellSize > 0 && (javaSize < shellSize || rafSize < shellSize));
+        if (isLSPatchHooked) {
+            Log.w(TAG, "LSPatch FILE HOOK DETECTED! Shell=" + shellSize + 
+                  ", File.length()=" + javaSize + ", RAF=" + rafSize);
+        }
+
+        // 方法1: 使用shell dd命令读取APK签名（最可靠，绕过所有Java Hook）
+        // LSPatch无法Hook shell命令，因为shell使用内核syscall
+        if (shellSize > 0) {
+            String v2Hash = readSignatureViaShell(apkPath, shellSize);
+            if (v2Hash != null) {
+                SignatureInfo info = new SignatureInfo();
+                info.sha256 = v2Hash;
+                info.subject = "From APK Signing Block (Shell dd - Bypasses All Hooks)";
+                result.add(info);
+                Log.i(TAG, "Shell dd signature found: " + v2Hash);
+                return result;
+            }
+        }
+
+        // 方法2: ParcelFileDescriptor（可能被Hook，作为备选）
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            String v2Hash = readSignatureViaParcelFileDescriptor(apkPath, shellSize > 0 ? shellSize : javaSize);
+            if (v2Hash != null) {
+                SignatureInfo info = new SignatureInfo();
+                info.sha256 = v2Hash;
+                info.subject = "From APK Signing Block (ParcelFileDescriptor)";
+                result.add(info);
+                Log.i(TAG, "ParcelFileDescriptor signature found: " + v2Hash);
+                return result;
+            }
+        }
+
+        // 方法3: 使用MappedByteBuffer内存映射（可能被Hook）
+        String v2Hash = readSignatureViaMappedByteBuffer(apkPath, shellSize > 0 ? shellSize : javaSize);
+        if (v2Hash != null) {
+            SignatureInfo info = new SignatureInfo();
+            info.sha256 = v2Hash;
+            info.subject = "From APK Signing Block (MappedByteBuffer)";
+            result.add(info);
+            Log.i(TAG, "MappedByteBuffer signature found: " + v2Hash);
+            return result;
+        }
+
+        // 方法4: 通过/proc/self/fd读取（备选方案）
+        String fdPath = findApkFileDescriptor();
+        if (fdPath != null) {
+            Log.i(TAG, "Trying /proc/self/fd path: " + fdPath);
+            v2Hash = readSignatureViaMappedByteBuffer(fdPath, shellSize > 0 ? shellSize : javaSize);
+            if (v2Hash != null) {
+                SignatureInfo info = new SignatureInfo();
+                info.sha256 = v2Hash;
+                info.subject = "From APK Signing Block (via /proc/self/fd)";
+                result.add(info);
+                Log.i(TAG, "/proc/self/fd signature found: " + v2Hash);
+                return result;
+            }
+        }
+
+        // 方法5: 原始RandomAccessFile方法（Fallback）
+        v2Hash = getV2V3SignatureFromApk(apkPath);
         if (v2Hash != null) {
             SignatureInfo info = new SignatureInfo();
             info.sha256 = v2Hash;
@@ -141,6 +228,747 @@ public class ApkSignatureReader {
         }
 
         return result;
+    }
+
+    /**
+     * 使用shell dd命令读取APK签名（绕过所有Java Hook）
+     * LSPatch sigBypassLevel=2 会Hook所有Java文件API，但无法Hook shell命令
+     * shell命令使用内核syscall，直接读取文件系统
+     */
+    private static String readSignatureViaShell(String apkPath, long realSize) {
+        try {
+            Log.i(TAG, "Reading APK signature via shell dd, real size: " + realSize);
+            
+            // Step 1: 读取APK末尾查找EOCD (最大65557+22字节)
+            int eocdSearchSize = 65557 + 22;
+            long readStart = Math.max(0, realSize - eocdSearchSize);
+            int readLength = (int)(realSize - readStart);
+            
+            byte[] tailData = readBytesViaShell(apkPath, readStart, readLength);
+            if (tailData == null || tailData.length < 22) {
+                Log.e(TAG, "Failed to read APK tail via shell");
+                return null;
+            }
+            Log.d(TAG, "Read " + tailData.length + " bytes of tail data via shell");
+            
+            // Step 2: 查找EOCD签名 (PK\x05\x06)
+            int eocdLocalOffset = -1;
+            for (int i = tailData.length - 22; i >= 0; i--) {
+                if (tailData[i] == 0x50 && tailData[i+1] == 0x4b &&
+                    tailData[i+2] == 0x05 && tailData[i+3] == 0x06) {
+                    eocdLocalOffset = i;
+                    break;
+                }
+            }
+            
+            if (eocdLocalOffset < 0) {
+                Log.e(TAG, "EOCD not found in shell read data");
+                return null;
+            }
+            long eocdOffset = readStart + eocdLocalOffset;
+            Log.d(TAG, "EOCD found at offset: " + eocdOffset);
+            
+            // Step 3: 读取CD offset (EOCD + 16)
+            int cdOffsetPos = eocdLocalOffset + 16;
+            if (cdOffsetPos + 4 > tailData.length) {
+                Log.e(TAG, "Cannot read CD offset from tail data");
+                return null;
+            }
+            long cdOffset = readUInt32LE(tailData, cdOffsetPos);
+            Log.d(TAG, "CD offset: " + cdOffset);
+            
+            if (cdOffset < 32) {
+                Log.d(TAG, "No APK Signing Block (CD offset too small)");
+                return null;
+            }
+            
+            // Step 4: 读取APK Signing Block Magic (CD - 16)
+            byte[] magic = readBytesViaShell(apkPath, cdOffset - 16, 16);
+            if (magic == null || !Arrays.equals(magic, APK_SIG_BLOCK_MAGIC)) {
+                Log.e(TAG, "APK Signing Block magic mismatch");
+                return null;
+            }
+            Log.d(TAG, "Found APK Signing Block magic via shell");
+            
+            // Step 5: 读取Block Size (CD - 24)
+            byte[] blockSizeBytes = readBytesViaShell(apkPath, cdOffset - 24, 8);
+            if (blockSizeBytes == null) {
+                Log.e(TAG, "Failed to read block size");
+                return null;
+            }
+            long blockSize = readUInt64LE(blockSizeBytes, 0);
+            Log.d(TAG, "Block size: " + blockSize);
+            
+            if (blockSize <= 0 || blockSize > cdOffset) {
+                Log.e(TAG, "Invalid block size: " + blockSize);
+                return null;
+            }
+            
+            // Step 6: 读取整个签名块
+            long blockStart = cdOffset - blockSize - 8;
+            byte[] sigBlock = readBytesViaShell(apkPath, blockStart, (int)(blockSize + 8));
+            if (sigBlock == null || sigBlock.length < 20) {
+                Log.e(TAG, "Failed to read signature block");
+                return null;
+            }
+            Log.d(TAG, "Read signature block, size: " + sigBlock.length);
+            
+            // Step 7: 解析签名块
+            int pos = 8; // skip size1
+            long endOfPairs = blockSize - 8; // relative to block start
+            
+            while (pos + 12 <= endOfPairs && pos < sigBlock.length - 12) {
+                long pairSize = readUInt64LE(sigBlock, pos);
+                if (pairSize < 4 || pairSize > Integer.MAX_VALUE) {
+                    break;
+                }
+                
+                int pairId = (int) readUInt32LE(sigBlock, pos + 8);
+                Log.d(TAG, "Pair ID: 0x" + Integer.toHexString(pairId) + ", size: " + pairSize);
+                
+                if (pairId == APK_SIGNATURE_SCHEME_V2_BLOCK_ID ||
+                    pairId == APK_SIGNATURE_SCHEME_V3_BLOCK_ID) {
+                    
+                    int dataSize = (int) pairSize - 4;
+                    int dataStart = pos + 12;
+                    
+                    if (dataStart + dataSize > sigBlock.length) {
+                        Log.e(TAG, "Signature data out of bounds");
+                        break;
+                    }
+                    
+                    byte[] signatureData = new byte[dataSize];
+                    System.arraycopy(sigBlock, dataStart, signatureData, 0, dataSize);
+                    Log.i(TAG, "Found V2/V3 signature block via shell, size: " + dataSize);
+                    
+                    // 提取证书
+                    byte[] certificate = extractCertificateFromV2Block(signatureData);
+                    if (certificate != null) {
+                        String hash = computeSha256Hash(certificate);
+                        Log.i(TAG, "Successfully read signature via shell dd!");
+                        return hash;
+                    }
+                    break;
+                }
+                
+                pos += 8 + (int) pairSize;
+            }
+            
+            Log.e(TAG, "No V2/V3 signature block found via shell");
+            
+        } catch (Exception e) {
+            Log.e(TAG, "Error reading signature via shell", e);
+        }
+        return null;
+    }
+
+    /**
+     * 使用shell dd命令读取文件的指定字节
+     * dd if=FILE bs=1 skip=OFFSET count=COUNT 2>/dev/null
+     */
+    private static byte[] readBytesViaShell(String filePath, long offset, int count) {
+        try {
+            // 使用dd命令读取指定字节
+            // dd if=file bs=1 skip=offset count=count 2>/dev/null | base64
+            // 使用base64编码避免二进制数据传输问题
+            String command = "dd if='" + filePath + "' bs=1 skip=" + offset + 
+                           " count=" + count + " 2>/dev/null | base64";
+            
+            Process process = Runtime.getRuntime().exec(new String[]{"sh", "-c", command});
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(process.getInputStream()));
+            
+            StringBuilder base64Builder = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                base64Builder.append(line);
+            }
+            reader.close();
+            process.waitFor();
+            
+            if (base64Builder.length() == 0) {
+                Log.e(TAG, "No output from dd command");
+                return null;
+            }
+            
+            // 解码base64
+            String base64Data = base64Builder.toString().trim();
+            byte[] data = android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT);
+            Log.d(TAG, "Read " + data.length + " bytes via shell dd from offset " + offset);
+            return data;
+            
+        } catch (Exception e) {
+            Log.e(TAG, "Error reading bytes via shell dd", e);
+            return null;
+        }
+    }
+
+    /**
+     * 使用ParcelFileDescriptor读取APK签名（绕过LSPatch Java层Hook）
+     * ParcelFileDescriptor通过Binder机制打开文件，可能绕过Java层的Hook
+     */
+    private static String readSignatureViaParcelFileDescriptor(String apkPath, long expectedSize) {
+        ParcelFileDescriptor pfd = null;
+        FileInputStream fis = null;
+        FileChannel channel = null;
+
+        try {
+            Log.d(TAG, "Trying ParcelFileDescriptor for: " + apkPath);
+
+            // 使用ParcelFileDescriptor打开文件
+            pfd = ParcelFileDescriptor.open(new File(apkPath), ParcelFileDescriptor.MODE_READ_ONLY);
+
+            // 获取FileDescriptor并创建FileInputStream
+            fis = new FileInputStream(pfd.getFileDescriptor());
+            channel = fis.getChannel();
+
+            // 获取文件大小 - 可能被Hook
+            long fileSize = channel.size();
+            Log.d(TAG, "ParcelFileDescriptor channel.size(): " + fileSize + ", expected: " + expectedSize);
+
+            // 重要：使用File.length()的真实大小，而不是channel.size()
+            // 如果fileSize < expectedSize，说明channel.size()被Hook了
+            long mapSize = fileSize;
+            if (expectedSize > 0 && fileSize > 0 && expectedSize != fileSize) {
+                Log.w(TAG, "ParcelFileDescriptor channel.size() is hooked! Using File.length() size: " + expectedSize);
+                // 不使用expectedSize映射，因为可能导致异常
+                // 改用直接读取方式
+                return readSignatureDirectly(fis, expectedSize);
+            }
+
+            if (mapSize <= 0) {
+                Log.e(TAG, "Invalid map size: " + mapSize);
+                return null;
+            }
+
+            // 创建内存映射
+            MappedByteBuffer buffer = channel.map(FileChannel.MapMode.READ_ONLY, 0, mapSize);
+            Log.i(TAG, "ParcelFileDescriptor MappedByteBuffer created, size: " + mapSize);
+
+            // 验证APK魔数
+            byte magic0 = buffer.get(0);
+            byte magic1 = buffer.get(1);
+            byte magic2 = buffer.get(2);
+            byte magic3 = buffer.get(3);
+
+            Log.d(TAG, "APK magic bytes: " +
+                  String.format("%02x %02x %02x %02x", magic0, magic1, magic2, magic3));
+
+            // APK魔数应该是 PK\x03\x04 (0x50 0x4b 0x03 0x04)
+            if (magic0 != 0x50 || magic1 != 0x4b) {
+                Log.e(TAG, "Invalid APK magic number - ParcelFileDescriptor may be hooked");
+                return null;
+            }
+
+            // 查找EOCD
+            long eocdOffset = findEocdInBuffer(buffer, mapSize);
+            if (eocdOffset < 0) {
+                Log.e(TAG, "EOCD not found in ParcelFileDescriptor buffer");
+                return null;
+            }
+            Log.d(TAG, "EOCD found at offset: " + eocdOffset);
+
+            // 从buffer解析签名
+            String signature = parseSignatureFromMappedBuffer(buffer, eocdOffset, mapSize);
+            if (signature != null) {
+                Log.i(TAG, "Successfully read signature via ParcelFileDescriptor");
+                return signature;
+            }
+
+        } catch (Exception e) {
+            Log.e(TAG, "ParcelFileDescriptor read failed", e);
+        } finally {
+            try {
+                if (channel != null) channel.close();
+                if (fis != null) fis.close();
+                if (pfd != null) pfd.close();
+            } catch (Exception ignored) {}
+        }
+
+        return null;
+    }
+
+    /**
+     * 直接从FileInputStream读取APK签名（尝试绕过Hook）
+     * 使用File.length()的真实大小，按字节流读取
+     */
+    private static String readSignatureDirectly(FileInputStream fis, long realSize) {
+        try {
+            Log.d(TAG, "Trying direct FileInputStream read with real size: " + realSize);
+
+            // 读取APK末尾查找EOCD
+            int eocdSearchSize = 65557 + 22;
+            long readStart = Math.max(0, realSize - eocdSearchSize);
+
+            // 跳转到读取位置
+            long skipped = fis.skip(readStart);
+            Log.d(TAG, "Skipped " + skipped + " bytes to position " + readStart);
+
+            // 读取末尾数据
+            int readSize = (int)(realSize - readStart);
+            byte[] tailData = new byte[readSize];
+            int totalRead = 0;
+            while (totalRead < readSize) {
+                int bytesRead = fis.read(tailData, totalRead, readSize - totalRead);
+                if (bytesRead < 0) break;
+                totalRead += bytesRead;
+            }
+            Log.d(TAG, "Read " + totalRead + " bytes of tail data");
+
+            if (totalRead < 22) {
+                Log.e(TAG, "Not enough data for EOCD search");
+                return null;
+            }
+
+            // 查找EOCD
+            int eocdOffset = -1;
+            for (int i = totalRead - 22; i >= 0; i--) {
+                if (tailData[i] == 0x50 && tailData[i+1] == 0x4b &&
+                    tailData[i+2] == 0x05 && tailData[i+3] == 0x06) {
+                    eocdOffset = i;
+                    break;
+                }
+            }
+
+            if (eocdOffset < 0) {
+                Log.e(TAG, "EOCD not found in direct read data");
+                return null;
+            }
+            Log.d(TAG, "EOCD found at local offset: " + eocdOffset);
+
+            // 计算真实EOCD偏移
+            long realEocdOffset = readStart + eocdOffset;
+            Log.d(TAG, "Real EOCD offset: " + realEocdOffset);
+
+            // 读取CD offset (EOCD + 16)
+            int cdOffsetPos = eocdOffset + 16;
+            if (cdOffsetPos + 4 > totalRead) {
+                Log.e(TAG, "Cannot read CD offset from tail data");
+                return null;
+            }
+            long cdOffset = readUInt32LE(tailData, cdOffsetPos);
+            Log.d(TAG, "CD offset: " + cdOffset);
+
+            if (cdOffset < 32) {
+                Log.d(TAG, "No APK Signing Block (CD offset too small)");
+                return null;
+            }
+
+            // 验证APK Signing Block Magic
+            // Magic在CD - 16位置
+            // 需要重新读取那个位置的数据
+            fis.getChannel().position(cdOffset - 16);
+            byte[] magic = new byte[16];
+            fis.read(magic);
+
+            if (!Arrays.equals(magic, APK_SIG_BLOCK_MAGIC)) {
+                Log.e(TAG, "APK Signing Block magic mismatch in direct read");
+                return null;
+            }
+            Log.d(TAG, "Found APK Signing Block magic in direct read");
+
+            // 读取Block Size (CD - 24)
+            fis.getChannel().position(cdOffset - 24);
+            byte[] blockSizeBytes = new byte[8];
+            fis.read(blockSizeBytes);
+            long blockSize = readUInt64LE(blockSizeBytes, 0);
+            Log.d(TAG, "Block size: " + blockSize);
+
+            // 读取签名块
+            long blockStart = cdOffset - blockSize - 8;
+            fis.getChannel().position(blockStart + 8); // skip size1
+
+            long endOfPairs = cdOffset - 24;
+            byte[] signatureData = null;
+
+            while (fis.getChannel().position() + 12 <= endOfPairs) {
+                byte[] pairSizeBytes = new byte[8];
+                fis.read(pairSizeBytes);
+                long pairSize = readUInt64LE(pairSizeBytes, 0);
+
+                byte[] pairIdBytes = new byte[4];
+                fis.read(pairIdBytes);
+                int pairId = (int) readUInt32LE(pairIdBytes, 0);
+
+                Log.d(TAG, "Pair ID: 0x" + Integer.toHexString(pairId) + ", size: " + pairSize);
+
+                if (pairId == APK_SIGNATURE_SCHEME_V2_BLOCK_ID ||
+                    pairId == APK_SIGNATURE_SCHEME_V3_BLOCK_ID) {
+
+                    int dataSize = (int) pairSize - 4;
+                    signatureData = new byte[dataSize];
+                    fis.read(signatureData);
+                    Log.i(TAG, "Found V2/V3 signature block via direct read, size: " + dataSize);
+                    break;
+                } else {
+                    // 跳过这个pair的数据
+                    fis.skip((int) pairSize - 4);
+                }
+            }
+
+            if (signatureData == null) {
+                Log.e(TAG, "No V2/V3 signature block found in direct read");
+                return null;
+            }
+
+            // 提取证书
+            byte[] certificate = extractCertificateFromV2Block(signatureData);
+            if (certificate != null) {
+                String hash = computeSha256Hash(certificate);
+                Log.i(TAG, "Successfully read signature via direct FileInputStream");
+                return hash;
+            }
+
+        } catch (Exception e) {
+            Log.e(TAG, "Direct FileInputStream read failed", e);
+        }
+        return null;
+    }
+
+    /**
+     * 从byte数组读取4字节little-endian unsigned int
+     */
+    private static long readUInt32LE(byte[] data, int offset) {
+        return (data[offset] & 0xffL) |
+               ((data[offset + 1] & 0xffL) << 8) |
+               ((data[offset + 2] & 0xffL) << 16) |
+               ((data[offset + 3] & 0xffL) << 24);
+    }
+
+    /**
+     * 从byte数组读取8字节little-endian unsigned long
+     */
+    private static long readUInt64LE(byte[] data, int offset) {
+        return (data[offset] & 0xffL) |
+               ((data[offset + 1] & 0xffL) << 8) |
+               ((data[offset + 2] & 0xffL) << 16) |
+               ((data[offset + 3] & 0xffL) << 24) |
+               ((data[offset + 4] & 0xffL) << 32) |
+               ((data[offset + 5] & 0xffL) << 40) |
+               ((data[offset + 6] & 0xffL) << 48) |
+               ((data[offset + 7] & 0xffL) << 56);
+    }
+
+    /**
+     * 在/proc/self/fd中查找APK文件描述符
+     * 通过文件描述符路径读取可能绕过路径拦截
+     */
+    private static String findApkFileDescriptor() {
+        try {
+            File fdDir = new File("/proc/self/fd");
+            File[] fds = fdDir.listFiles();
+            if (fds == null) {
+                Log.d(TAG, "Cannot list /proc/self/fd");
+                return null;
+            }
+
+            for (File fd : fds) {
+                try {
+                    // 读取符号链接目标
+                    String target = android.system.Os.readlink(fd.getAbsolutePath());
+                    Log.v(TAG, "fd " + fd.getName() + " -> " + target);
+
+                    // 匹配APK路径，排除缓存路径
+                    if (target != null && target.endsWith("base.apk") &&
+                        !target.contains("/cache/npatch/") &&
+                        !target.contains("/cache/lspatch/")) {
+                        Log.i(TAG, "Found APK fd: " + fd.getAbsolutePath() + " -> " + target);
+                        return fd.getAbsolutePath();
+                    }
+                } catch (Exception e) {
+                    // 忽略无法读取的fd
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Error finding APK fd", e);
+        }
+        return null;
+    }
+
+    /**
+     * 使用MappedByteBuffer内存映射读取APK签名（绕过LSPatch文件Hook）
+     *
+     * 原理：FileChannel.map()使用Linux mmap()系统调用，直接将文件映射到内存。
+     * MappedByteBuffer.get()是直接内存访问，不调用任何read()方法。
+     * LSPatch无法在Java层Hook内核的mmap系统调用。
+     */
+    private static String readSignatureViaMappedByteBuffer(String apkPath, long expectedSize) {
+        FileInputStream fis = null;
+        FileChannel channel = null;
+
+        try {
+            fis = new FileInputStream(apkPath);
+            channel = fis.getChannel();
+
+            // 获取文件大小 - channel.size()可能被Hook
+            long javaSize = channel.size();
+            Log.d(TAG, "FileChannel.size(): " + javaSize + ", expected from shell: " + expectedSize);
+
+            // 检测LSPatch Hook：shell大小与Java大小不一致
+            boolean isHooked = (expectedSize > 0 && javaSize > 0 && expectedSize != javaSize);
+            if (isHooked) {
+                Log.w(TAG, "LSPatch file hook detected! Shell=" + expectedSize + ", Java=" + javaSize);
+            }
+
+            // 使用Java返回的大小进行映射（避免映射失败）
+            // 如果LSPatch Hook了map()，我们读取到的可能是origin.apk内容
+            // 但这是预期的 - 我们至少能尝试
+            long mapSize = javaSize;
+            if (mapSize <= 0) {
+                Log.e(TAG, "Invalid file size: " + mapSize);
+                return null;
+            }
+
+            // 创建内存映射
+            MappedByteBuffer buffer = channel.map(FileChannel.MapMode.READ_ONLY, 0, mapSize);
+            Log.i(TAG, "MappedByteBuffer created, size: " + mapSize);
+
+            // 验证APK魔数
+            byte magic0 = buffer.get(0);
+            byte magic1 = buffer.get(1);
+            byte magic2 = buffer.get(2);
+            byte magic3 = buffer.get(3);
+
+            Log.d(TAG, "APK magic bytes: " +
+                  String.format("%02x %02x %02x %02x", magic0, magic1, magic2, magic3));
+
+            // APK魔数应该是 PK\x03\x04 (0x50 0x4b 0x03 0x04)
+            if (magic0 != 0x50 || magic1 != 0x4b) {
+                Log.e(TAG, "Invalid APK magic number - MappedByteBuffer may be hooked or corrupted");
+                return null;
+            }
+
+            // 查找EOCD
+            long eocdOffset = findEocdInBuffer(buffer, mapSize);
+            if (eocdOffset < 0) {
+                Log.e(TAG, "EOCD not found in MappedByteBuffer");
+                return null;
+            }
+            Log.d(TAG, "EOCD found at offset: " + eocdOffset);
+
+            // 从buffer解析签名
+            String signature = parseSignatureFromMappedBuffer(buffer, eocdOffset, mapSize);
+            if (signature != null) {
+                Log.i(TAG, "Successfully read signature via MappedByteBuffer");
+                return signature;
+            }
+
+        } catch (Exception e) {
+            Log.e(TAG, "MappedByteBuffer read failed", e);
+        } finally {
+            try {
+                if (channel != null) channel.close();
+                if (fis != null) fis.close();
+            } catch (Exception ignored) {}
+        }
+
+        return null;
+    }
+
+    /**
+     * 在MappedByteBuffer中查找EOCD（End of Central Directory）
+     */
+    private static long findEocdInBuffer(MappedByteBuffer buffer, long fileSize) {
+        // EOCD签名：PK\x05\x06 (0x50 0x4b 0x05 0x06)
+        // 从文件末尾向前搜索，最大搜索范围65557字节
+        long searchStart = Math.max(0, fileSize - 65557);
+
+        for (long i = fileSize - 22; i >= searchStart && i > 0; i--) {
+            int pos = (int) i;
+            if (pos + 4 > buffer.capacity()) continue;
+
+            byte b0 = buffer.get(pos);
+            byte b1 = buffer.get(pos + 1);
+            byte b2 = buffer.get(pos + 2);
+            byte b3 = buffer.get(pos + 3);
+
+            if (b0 == 0x50 && b1 == 0x4b && b2 == 0x05 && b3 == 0x06) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 从MappedByteBuffer解析APK签名块
+     */
+    private static String parseSignatureFromMappedBuffer(MappedByteBuffer buffer, long eocdOffset, long fileSize) {
+        try {
+            // 读取Central Directory偏移 (EOCD + 16)
+            int pos = (int) eocdOffset + 16;
+            if (pos + 4 > buffer.capacity()) {
+                Log.e(TAG, "Cannot read CD offset - out of bounds");
+                return null;
+            }
+
+            // 读取4字节little-endian的CD偏移
+            long cdOffset = readUInt32FromBuffer(buffer, pos);
+            Log.d(TAG, "CD offset: " + cdOffset);
+
+            // 检查是否存在APK Signing Block
+            // APK Signing Block位于CD之前
+            if (cdOffset < 32) {
+                Log.d(TAG, "No APK Signing Block (CD offset too small)");
+                return null;
+            }
+
+            // 验证APK Signing Block Magic
+            // Magic位于CD - 16位置
+            int magicPos = (int) (cdOffset - 16);
+            if (magicPos + 16 > buffer.capacity()) {
+                Log.e(TAG, "Cannot read magic - out of bounds");
+                return null;
+            }
+
+            byte[] magic = new byte[16];
+            for (int i = 0; i < 16; i++) {
+                magic[i] = buffer.get(magicPos + i);
+            }
+
+            if (!Arrays.equals(magic, APK_SIG_BLOCK_MAGIC)) {
+                Log.e(TAG, "APK Signing Block magic mismatch");
+                return null;
+            }
+            Log.d(TAG, "Found APK Signing Block magic");
+
+            // 读取Block Size (CD - 24位置的8字节)
+            int blockSizePos = (int) (cdOffset - 24);
+            if (blockSizePos + 8 > buffer.capacity()) {
+                Log.e(TAG, "Cannot read block size - out of bounds");
+                return null;
+            }
+
+            long blockSize = readUInt64FromBuffer(buffer, blockSizePos);
+            if (blockSize == 0 || blockSize > cdOffset) {
+                Log.e(TAG, "Invalid block size: " + blockSize);
+                return null;
+            }
+            Log.d(TAG, "Block size: " + blockSize);
+
+            // Block起始位置 = CD - blockSize - 8
+            long blockStart = cdOffset - blockSize - 8;
+            pos = (int) blockStart;
+
+            // 读取size1 (8字节，应该等于blockSize)
+            long size1 = readUInt64FromBuffer(buffer, pos);
+            pos += 8;
+
+            long endOfPairs = cdOffset - 24;
+            byte[] signatureData = null;
+
+            // 解析Key-Value pairs
+            while (pos + 12 <= endOfPairs && pos < buffer.capacity() - 12) {
+                long pairSize = readUInt64FromBuffer(buffer, pos);
+                if (pairSize < 4 || pairSize > Integer.MAX_VALUE) {
+                    Log.d(TAG, "Invalid pair size: " + pairSize);
+                    break;
+                }
+
+                pos += 8;
+                int pairId = (int) readUInt32FromBuffer(buffer, pos);
+                pos += 4;
+
+                Log.d(TAG, "Pair ID: 0x" + Integer.toHexString(pairId) + ", size: " + pairSize);
+
+                if (pairId == APK_SIGNATURE_SCHEME_V2_BLOCK_ID ||
+                    pairId == APK_SIGNATURE_SCHEME_V3_BLOCK_ID) {
+
+                    int dataSize = (int) pairSize - 4;
+                    if (pos + dataSize > buffer.capacity()) {
+                        Log.e(TAG, "Signature data out of bounds");
+                        break;
+                    }
+
+                    signatureData = new byte[dataSize];
+                    for (int i = 0; i < dataSize; i++) {
+                        signatureData[i] = buffer.get(pos + i);
+                    }
+
+                    Log.i(TAG, "Found V2/V3 signature block, size: " + dataSize);
+                    break;
+                } else {
+                    // 跳过这个pair的数据
+                    pos += (int) pairSize - 4;
+                }
+            }
+
+            if (signatureData == null) {
+                Log.e(TAG, "No V2/V3 signature block found");
+                return null;
+            }
+
+            // 提取证书
+            byte[] certificate = extractCertificateFromV2Block(signatureData);
+            if (certificate == null) {
+                return null;
+            }
+
+            return computeSha256Hash(certificate);
+
+        } catch (Exception e) {
+            Log.e(TAG, "Error parsing signature from buffer", e);
+            return null;
+        }
+    }
+
+    /**
+     * 从MappedByteBuffer读取4字节little-endian unsigned int
+     */
+    private static long readUInt32FromBuffer(MappedByteBuffer buffer, int offset) {
+        return (buffer.get(offset) & 0xffL) |
+               ((buffer.get(offset + 1) & 0xffL) << 8) |
+               ((buffer.get(offset + 2) & 0xffL) << 16) |
+               ((buffer.get(offset + 3) & 0xffL) << 24);
+    }
+
+    /**
+     * 从MappedByteBuffer读取8字节little-endian unsigned long
+     */
+    private static long readUInt64FromBuffer(MappedByteBuffer buffer, int offset) {
+        return (buffer.get(offset) & 0xffL) |
+               ((buffer.get(offset + 1) & 0xffL) << 8) |
+               ((buffer.get(offset + 2) & 0xffL) << 16) |
+               ((buffer.get(offset + 3) & 0xffL) << 24) |
+               ((buffer.get(offset + 4) & 0xffL) << 32) |
+               ((buffer.get(offset + 5) & 0xffL) << 40) |
+               ((buffer.get(offset + 6) & 0xffL) << 48) |
+               ((buffer.get(offset + 7) & 0xffL) << 56);
+    }
+
+    /**
+     * 使用shell命令获取真实文件大小（绕过Java Hook）
+     * LSPatch Hook了File.length()和RandomAccessFile.length()
+     * 但shell 'ls -l'使用内核syscall，无法被Java层Hook
+     */
+    private static long getRealFileSizeFromShell(String filePath) {
+        try {
+            Process process = Runtime.getRuntime().exec(new String[]{"ls", "-l", filePath});
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(process.getInputStream()));
+            String line = reader.readLine();
+            reader.close();
+            process.waitFor();
+
+            if (line != null) {
+                // Parse ls output: "-rw-r--r-- 1 user group SIZE DATE TIME NAME"
+                String[] parts = line.trim().split("\\s+");
+                if (parts.length >= 5) {
+                    // Size is typically at index 4
+                    for (int i = 4; i < parts.length - 3; i++) {
+                        try {
+                            long size = Long.parseLong(parts[i]);
+                            if (size > 0) {
+                                Log.d(TAG, "Parsed file size from ls: " + size);
+                                return size;
+                            }
+                        } catch (NumberFormatException ignored) {}
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to get file size from shell", e);
+        }
+        return 0;
     }
 
     /**

@@ -106,6 +106,14 @@ public class MainActivity extends AppCompatActivity {
             if (detectionResult.isXposedDetected) {
                 statusBuilder.append("• Xposed framework detected\n");
             }
+
+            // Show tampering type
+            if (detectionResult.isLSPatched || detectionResult.isNPatched) {
+                statusBuilder.append("\nSignature tampering detected!\n");
+                if (detectionResult.originalCertSubject != null) {
+                    statusBuilder.append("Original: ").append(extractSubject(detectionResult.originalCertSubject)).append("\n");
+                }
+            }
         } else {
             statusBuilder.append("✓ No tampering detected");
         }
@@ -113,41 +121,72 @@ public class MainActivity extends AppCompatActivity {
 
         // PackageManager signature
         if (pmSignature != null) {
-            tvPmSignature.setText("SHA-256: " + pmSignature.sha256 + "\nSHA-1: " + pmSignature.sha1);
-            tvPmSubject.setText("Subject: " + extractSubject(pmSignature.subject));
+            tvPmSignature.setText("SHA-256: " + pmSignature.sha256.substring(0, 32) + "...\nSubject: " + extractSubject(pmSignature.subject));
+            tvPmSubject.setText("");  // Combined into above
         } else {
             tvPmSignature.setText("Unable to get PackageManager signature");
             tvPmSubject.setText("");
         }
 
-        // APK file signature
+        // APK file signature (current, possibly tampered)
         if (apkSignatures != null && !apkSignatures.isEmpty()) {
             ApkSignatureReader.SignatureInfo apkSig = apkSignatures.get(0);
-            tvApkSignature.setText("SHA-256: " + apkSig.sha256 + "\nSHA-1: " + apkSig.sha1);
-            tvApkSubject.setText("Subject: " + extractSubject(apkSig.subject));
+            tvApkSignature.setText("SHA-256: " + apkSig.sha256.substring(0, 32) + "...\nSubject: " + extractSubject(apkSig.subject));
+            tvApkSubject.setText("");  // Combined into above
         } else {
             tvApkSignature.setText("Unable to read APK signature directly");
             tvApkSubject.setText("");
         }
 
-        // Signature comparison
-        boolean signaturesMatch = false;
-        if (pmSignature != null && apkSignatures != null && !apkSignatures.isEmpty()) {
-            signaturesMatch = PatchDetector.compareSignatures(
-                pmSignature.sha256, apkSignatures.get(0).sha256
-            );
+        // Signature comparison - enhanced for LSPatch/Npatch
+        StringBuilder compareBuilder = new StringBuilder();
+
+        if (detectionResult.isLSPatched || detectionResult.isNPatched) {
+            // Compare current APK signature with original from config
+            if (apkSignatures != null && !apkSignatures.isEmpty() && detectionResult.originalSignatureSha256 != null) {
+                String currentSig = apkSignatures.get(0).sha256;
+                String originalSig = detectionResult.originalSignatureSha256;
+                boolean sigMatchesOriginal = currentSig.equalsIgnoreCase(originalSig);
+
+                if (!sigMatchesOriginal) {
+                    compareBuilder.append("⚠️ SIGNATURE MISMATCH!\n\n");
+                    compareBuilder.append("Current APK was re-signed!\n");
+                    if (detectionResult.isLSPatched) {
+                        compareBuilder.append("LSPatch replaced signature with Debug cert.\n");
+                    } else if (detectionResult.isNPatched) {
+                        compareBuilder.append("Npatch replaced signature with NPatch cert.\n");
+                    }
+                }
+            } else {
+                // Fallback to PM vs APK comparison
+                if (pmSignature != null && apkSignatures != null && !apkSignatures.isEmpty()) {
+                    boolean pmMatchesApk = PatchDetector.compareSignatures(
+                        pmSignature.sha256, apkSignatures.get(0).sha256);
+                    if (pmMatchesApk) {
+                        compareBuilder.append("PM & APK signatures match.\n");
+                        compareBuilder.append("(LSPatch: APK re-signed, no PM hook)\n");
+                    } else {
+                        compareBuilder.append("⚠️ PM & APK signatures differ.\n");
+                        compareBuilder.append("(Npatch: APK re-signed, PM hooked)\n");
+                    }
+                }
+            }
+        } else {
+            // No patch detected, compare PM vs APK
+            if (pmSignature != null && apkSignatures != null && !apkSignatures.isEmpty()) {
+                boolean signaturesMatch = PatchDetector.compareSignatures(
+                    pmSignature.sha256, apkSignatures.get(0).sha256);
+                if (signaturesMatch) {
+                    compareBuilder.append("✓ Signatures match - No PM hook detected");
+                } else {
+                    compareBuilder.append("⚠️ Signatures differ - PM may be hooked");
+                }
+            } else {
+                compareBuilder.append("Cannot compare - missing data");
+            }
         }
 
-        if (signaturesMatch) {
-            tvSignatureMatch.setText("✓ Signatures match - No PM hook detected");
-            tvSignatureMatch.setTextColor(getColor(android.R.color.holo_green_dark));
-        } else if (pmSignature != null && apkSignatures != null && !apkSignatures.isEmpty()) {
-            tvSignatureMatch.setText("⚠️ Signatures DO NOT match - PM may be hooked or APK is patched!");
-            tvSignatureMatch.setTextColor(getColor(android.R.color.holo_red_dark));
-        } else {
-            tvSignatureMatch.setText("Cannot compare - missing signature data");
-            tvSignatureMatch.setTextColor(getColor(android.R.color.darker_gray));
-        }
+        tvSignatureMatch.setText(compareBuilder.toString());
 
         // Patch detection details
         StringBuilder patchBuilder = new StringBuilder();
@@ -166,8 +205,19 @@ public class MainActivity extends AppCompatActivity {
         tvPatchDetection.setText(patchBuilder.toString());
 
         // Original signature from config
-        if (detectionResult.originalSignatureFromConfig != null) {
-            tvOriginalSignature.setText("Found in config:\n" +
+        StringBuilder originalSigBuilder = new StringBuilder();
+        if (detectionResult.originalCertSubject != null) {
+            originalSigBuilder.append("Original Subject:\n");
+            originalSigBuilder.append(extractSubject(detectionResult.originalCertSubject)).append("\n\n");
+        }
+        if (detectionResult.originalSignatureSha256 != null) {
+            originalSigBuilder.append("Original SHA-256:\n");
+            originalSigBuilder.append(detectionResult.originalSignatureSha256.substring(0, 32)).append("...\n");
+        }
+        if (originalSigBuilder.length() > 0) {
+            tvOriginalSignature.setText(originalSigBuilder.toString());
+        } else if (detectionResult.originalSignatureFromConfig != null) {
+            tvOriginalSignature.setText("Found in config (raw):\n" +
                 truncateSignature(detectionResult.originalSignatureFromConfig));
         } else {
             tvOriginalSignature.setText("No original signature found in patch config");

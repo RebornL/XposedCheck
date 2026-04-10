@@ -9,9 +9,13 @@ import com.example.xposedcheck.utils.ApkSignatureReader;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.security.MessageDigest;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.zip.ZipEntry;
@@ -43,6 +47,8 @@ public class PatchDetector {
         public String lspatchConfig;
         public String npatchConfig;
         public String originalSignatureFromConfig;
+        public String originalSignatureSha256;   // Parsed SHA256 from config
+        public String originalCertSubject;       // Parsed subject from config
         public List<String> detectedIndicators;
         public String error;
 
@@ -86,15 +92,45 @@ public class PatchDetector {
             String apkPath = getRealApkPath(context);
             Log.d(TAG, "Checking APK: " + apkPath);
 
+            // CRITICAL: Get real APK size via shell command (bypasses Java hooks!)
+            // LSPatch hooks File.length(), RandomAccessFile.length(), ZipFile etc.
+            // But shell 'ls -l' uses native syscalls that can't be hooked from Java
+            long realFileSize = getRealFileSizeFromShell(apkPath);
+            Log.i(TAG, "Real APK size from shell ls: " + realFileSize);
+
+            // Get sizes from potentially hooked Java APIs
+            File apkFile = new File(apkPath);
+            long javaFileSize = apkFile.length();
+            Log.i(TAG, "File.length() size: " + javaFileSize);
+
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(apkPath, "r")) {
+                long rafSize = raf.length();
+                Log.i(TAG, "RandomAccessFile.length() size: " + rafSize);
+
+                // LSPatch sigBypassLevel=2 hooks ALL file APIs to return origin.apk content
+                // Real APK size is larger (contains lspatch assets + origin.apk)
+                // Hooked APIs return smaller size (just origin.apk content)
+                if (realFileSize > 0 && (javaFileSize < realFileSize || rafSize < realFileSize)) {
+                    result.isLSPatched = true;
+                    result.detectedIndicators.add("⚠️ LSPatch FILE HOOK DETECTED!");
+                    result.detectedIndicators.add("Real size (shell): " + realFileSize + " bytes");
+                    result.detectedIndicators.add("Java File.length(): " + javaFileSize + " bytes");
+                    result.detectedIndicators.add("RAF.length(): " + rafSize + " bytes");
+                    result.detectedIndicators.add("Size difference = LSPatch assets hidden");
+                    Log.i(TAG, "LSPatch detected! Shell sees " + realFileSize +
+                          " bytes, but Java APIs see " + javaFileSize + "/" + rafSize + " bytes");
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Error comparing file sizes", e);
+            }
+
+            // Try to read patch config (may fail if ZipFile is also hooked)
             try (ZipFile zipFile = new ZipFile(apkPath)) {
-                // Check for LSPatch
                 checkLSPatch(zipFile, result);
-
-                // Check for Npatch
                 checkNpatch(zipFile, result);
-
-                // Check for general Xposed indicators
-                checkXposedIndicators(zipFile, result);
+            } catch (Exception e) {
+                Log.e(TAG, "ZipFile method failed", e);
+                detectPatchingByDirectRead(apkPath, result, realFileSize);
             }
 
         } catch (Exception e) {
@@ -105,16 +141,267 @@ public class PatchDetector {
         return result;
     }
 
+    /**
+     * Direct read APK file to detect patching (bypasses ZipFile hooks)
+     * Similar approach to reading APK signature from V2 block
+     * @param actualFileSize The real APK size from File.length() (may differ from RAF due to LSPatch hook)
+     */
+    private static void detectPatchingByDirectRead(String apkPath, DetectionResult result, long actualFileSize) {
+        try {
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(apkPath, "r");
+
+            // First check for LSPatch config.json
+            byte[] lspatchConfig = extractFileFromZip(raf, "assets/lspatch/config.json");
+            if (lspatchConfig != null) {
+                result.isLSPatched = true;
+                result.detectedIndicators.add("LSPatch config found (direct read)");
+                Log.i(TAG, "LSPatch config found via direct read!");
+
+                String configStr = new String(lspatchConfig, "UTF-8");
+                result.lspatchConfig = configStr;
+
+                // Parse original signature
+                try {
+                    JSONObject json = new JSONObject(configStr);
+                    if (json.has("originalSignature")) {
+                        result.originalSignatureFromConfig = json.getString("originalSignature");
+                        result.detectedIndicators.add("Original signature found in LSPatch config");
+                        parseOriginalSignature(result);
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "Error parsing LSPatch config", e);
+                }
+            }
+
+            // Check for LSPatch loader.dex
+            byte[] loader = extractFileFromZip(raf, "assets/lspatch/loader.dex");
+            if (loader != null) {
+                result.detectedIndicators.add("LSPatch loader.dex found (direct read)");
+                result.isLSPatched = true;
+            }
+
+            // Check for LSPatch origin.apk
+            byte[] origin = extractFileFromZip(raf, "assets/lspatch/origin.apk");
+            if (origin != null) {
+                result.detectedIndicators.add("LSPatch origin.apk found (direct read)");
+                result.isLSPatched = true;
+            }
+
+            // Check for Npatch config.json
+            raf.seek(0);
+            byte[] npatchConfig = extractFileFromZip(raf, "assets/npatch/config.json");
+            if (npatchConfig != null) {
+                result.isNPatched = true;
+                result.detectedIndicators.add("Npatch config found (direct read)");
+                Log.i(TAG, "Npatch config found via direct read!");
+
+                String configStr = new String(npatchConfig, "UTF-8");
+                result.npatchConfig = configStr;
+
+                try {
+                    JSONObject json = new JSONObject(configStr);
+                    if (json.has("originalSignature")) {
+                        result.originalSignatureFromConfig = json.getString("originalSignature");
+                        result.detectedIndicators.add("Original signature found in Npatch config");
+                        parseOriginalSignature(result);
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "Error parsing Npatch config", e);
+                }
+            }
+
+            // Check for Npatch loader.dex
+            raf.seek(0);
+            byte[] npatchLoader = extractFileFromZip(raf, "assets/npatch/loader.dex");
+            if (npatchLoader != null) {
+                result.detectedIndicators.add("Npatch loader.dex found (direct read)");
+                result.isNPatched = true;
+            }
+
+            raf.close();
+
+            Log.i(TAG, "Detection result: LSPatch=" + result.isLSPatched + ", Npatch=" + result.isNPatched);
+
+        } catch (Exception e) {
+            Log.e(TAG, "Error in direct read detection", e);
+            // Fallback to ZipFile method
+            try (ZipFile zipFile = new ZipFile(apkPath)) {
+                checkLSPatch(zipFile, result);
+                checkNpatch(zipFile, result);
+            } catch (Exception ex) {
+                Log.e(TAG, "Fallback ZipFile also failed", ex);
+            }
+        }
+    }
+
+    /**
+     * Extract a file from ZIP using direct file reading (no ZipFile class)
+     * This bypasses potential ZipFile hooks by LSPatch
+     */
+    private static byte[] extractFileFromZip(java.io.RandomAccessFile raf, String fileName) {
+        try {
+            long fileLength = raf.length();
+            Log.d(TAG, "Extracting " + fileName + " from APK, size: " + fileLength);
+
+            // Find End of Central Directory (EOCD)
+            // EOCD signature: 0x06054b50 (little-endian: 50 4B 05 06)
+            long eocdOffset = -1;
+            byte[] buffer = new byte[4];
+
+            // Search from end of file backwards
+            long searchStart = Math.max(0, fileLength - 65557); // Max comment length + EOCD size
+            for (long i = fileLength - 22; i >= searchStart; i--) {
+                raf.seek(i);
+                raf.readFully(buffer);
+                // Check for EOCD signature in little-endian
+                if (buffer[0] == 0x50 && buffer[1] == 0x4B && buffer[2] == 0x05 && buffer[3] == 0x06) {
+                    eocdOffset = i;
+                    Log.d(TAG, "Found EOCD at offset: " + i);
+                    break;
+                }
+            }
+
+            if (eocdOffset < 0) {
+                Log.e(TAG, "EOCD not found in APK");
+                return null;
+            }
+
+            // Read Central Directory offset and size from EOCD
+            // EOCD format: signature(4) + disk(2+2) + entries(2+2) + size(4) + offset(4) + commentLen(2)
+            raf.seek(eocdOffset + 16);
+            long cdOffset = readUInt32LE(raf);
+            long cdSize = readUInt32LE(raf);
+
+            Log.d(TAG, "CD offset: " + cdOffset + ", size: " + cdSize);
+
+            // Parse Central Directory entries
+            long pos = cdOffset;
+            long cdEnd = cdOffset + cdSize;
+
+            while (pos < cdEnd - 46) {
+                raf.seek(pos);
+
+                // Check Central Directory entry signature (0x02014b50)
+                long sig = readUInt32LE(raf);
+                if (sig != 0x02014b50L) {
+                    Log.d(TAG, "Invalid CD signature at " + pos + ": " + Long.toHexString(sig));
+                    break;
+                }
+
+                // Read fixed-size fields (skip to name length)
+                raf.seek(pos + 28);
+                int nameLen = readUInt16LE(raf);
+                int extraLen = readUInt16LE(raf);
+                int commentLen = readUInt16LE(raf);
+
+                // Read compression method and sizes
+                raf.seek(pos + 10);
+                int compression = readUInt16LE(raf);
+                raf.seek(pos + 20);
+                long compressedSize = readUInt32LE(raf);
+                long uncompressedSize = readUInt32LE(raf);
+
+                // Read local header offset
+                raf.seek(pos + 42);
+                long localHeaderOffset = readUInt32LE(raf);
+
+                // Read filename
+                raf.seek(pos + 46);
+                byte[] nameBytes = new byte[nameLen];
+                raf.readFully(nameBytes);
+                String name = new String(nameBytes, "UTF-8");
+
+                // Check if this is our target file
+                if (name.equals(fileName)) {
+                    Log.i(TAG, "Found target file: " + name + " at local offset: " + localHeaderOffset);
+
+                    // Read from local file header
+                    raf.seek(localHeaderOffset);
+                    long localSig = readUInt32LE(raf);
+                    if (localSig != 0x04034b50L) {
+                        Log.e(TAG, "Invalid local header signature: " + Long.toHexString(localSig));
+                        return null;
+                    }
+
+                    // Read local header fields
+                    raf.seek(localHeaderOffset + 8);
+                    int localCompression = readUInt16LE(raf);
+                    raf.seek(localHeaderOffset + 18);
+                    long localCompressedSize = readUInt32LE(raf);
+                    raf.seek(localHeaderOffset + 26);
+                    int localNameLen = readUInt16LE(raf);
+                    int localExtraLen = readUInt16LE(raf);
+
+                    long dataSize = localCompressedSize;
+                    if (dataSize == 0) {
+                        dataSize = compressedSize;
+                    }
+
+                    Log.d(TAG, "File compression: " + localCompression + ", size: " + dataSize);
+
+                    // Skip to file data
+                    raf.seek(localHeaderOffset + 30 + localNameLen + localExtraLen);
+
+                    byte[] data = new byte[(int) dataSize];
+                    raf.readFully(data);
+
+                    // Decompress if needed
+                    if (localCompression == 8) { // DEFLATE
+                        java.util.zip.Inflater inflater = new java.util.zip.Inflater(true);
+                        inflater.setInput(data);
+                        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                        byte[] outBuffer = new byte[4096];
+                        while (!inflater.finished()) {
+                            int count = inflater.inflate(outBuffer);
+                            baos.write(outBuffer, 0, count);
+                        }
+                        inflater.end();
+                        Log.i(TAG, "Decompressed " + fileName + " from " + dataSize + " to " + baos.size() + " bytes");
+                        return baos.toByteArray();
+                    } else if (localCompression == 0) { // STORED
+                        Log.i(TAG, "Read " + fileName + " directly, size: " + dataSize);
+                        return data;
+                    }
+                }
+
+                // Move to next entry
+                pos += 46 + nameLen + extraLen + commentLen;
+            }
+
+        } catch (Exception e) {
+            Log.e(TAG, "Error extracting " + fileName, e);
+        }
+        return null;
+    }
+
+    private static long readUInt32LE(java.io.RandomAccessFile raf) throws Exception {
+        byte[] bytes = new byte[4];
+        raf.readFully(bytes);
+        return (bytes[0] & 0xFFL) |
+               ((bytes[1] & 0xFFL) << 8) |
+               ((bytes[2] & 0xFFL) << 16) |
+               ((bytes[3] & 0xFFL) << 24);
+    }
+
+    private static int readUInt16LE(java.io.RandomAccessFile raf) throws Exception {
+        byte[] bytes = new byte[2];
+        raf.readFully(bytes);
+        return (bytes[0] & 0xFF) | ((bytes[1] & 0xFF) << 8);
+    }
+
     private static void checkLSPatch(ZipFile zipFile, DetectionResult result) {
         boolean hasConfig = false;
         boolean hasLoader = false;
         boolean hasOrigin = false;
         boolean hasSo = false;
 
+        Log.i(TAG, "=== Checking for LSPatch ===");
+
         ZipEntry configEntry = zipFile.getEntry(LSPATCH_CONFIG);
         if (configEntry != null) {
             hasConfig = true;
             result.detectedIndicators.add("LSPatch config found: " + LSPATCH_CONFIG);
+            Log.i(TAG, "LSPatch config found!");
 
             try {
                 InputStream is = zipFile.getInputStream(configEntry);
@@ -133,6 +420,8 @@ public class PatchDetector {
                 if (json.has("originalSignature")) {
                     result.originalSignatureFromConfig = json.getString("originalSignature");
                     result.detectedIndicators.add("Original signature found in LSPatch config");
+                    // Parse the hex-encoded certificate
+                    parseOriginalSignature(result);
                 }
 
             } catch (Exception e) {
@@ -161,6 +450,8 @@ public class PatchDetector {
 
         // Consider LSPatch detected if config and at least one other component exists
         result.isLSPatched = hasConfig && (hasLoader || hasOrigin || hasSo);
+        Log.i(TAG, "LSPatch detection result: isLSPatched=" + result.isLSPatched +
+            " (config=" + hasConfig + ", loader=" + hasLoader + ", origin=" + hasOrigin + ", so=" + hasSo + ")");
     }
 
     private static void checkNpatch(ZipFile zipFile, DetectionResult result) {
@@ -191,6 +482,8 @@ public class PatchDetector {
                 if (json.has("originalSignature")) {
                     result.originalSignatureFromConfig = json.getString("originalSignature");
                     result.detectedIndicators.add("Original signature found in Npatch config");
+                    // Parse the hex-encoded certificate
+                    parseOriginalSignature(result);
                 }
 
             } catch (Exception e) {
@@ -316,6 +609,44 @@ public class PatchDetector {
     }
 
     /**
+     * Get real file size using shell command (bypasses Java hooks)
+     * LSPatch hooks File.length(), RandomAccessFile.length() etc.
+     * But shell 'ls -l' uses native Linux syscalls that can't be hooked from Java
+     */
+    private static long getRealFileSizeFromShell(String filePath) {
+        try {
+            // Use 'ls -l' to get file size - this uses native syscall
+            Process process = Runtime.getRuntime().exec(new String[]{"ls", "-l", filePath});
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(process.getInputStream()));
+            String line = reader.readLine();
+            reader.close();
+            process.waitFor();
+
+            if (line != null) {
+                // Parse ls output: "-rw-r--r-- 1 user group SIZE DATE TIME NAME"
+                String[] parts = line.trim().split("\\s+");
+                if (parts.length >= 5) {
+                    // Size is typically at index 4 (after permissions, links, owner, group)
+                    // But may vary, so find the numeric size before the date
+                    for (int i = 4; i < parts.length - 3; i++) {
+                        try {
+                            long size = Long.parseLong(parts[i]);
+                            if (size > 0) {
+                                Log.d(TAG, "Parsed file size from ls: " + size + " bytes");
+                                return size;
+                            }
+                        } catch (NumberFormatException ignored) {}
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to get file size from shell", e);
+        }
+        return 0;
+    }
+
+    /**
      * Get real APK path, bypassing potential Npatch/LSPatch hooks
      */
     private static String getRealApkPath(Context context) {
@@ -408,5 +739,51 @@ public class PatchDetector {
             Log.e(TAG, "Failed to read /proc/self/maps", e);
         }
         return null;
+    }
+
+    /**
+     * Parse originalSignature (hex string) from config into certificate info
+     * originalSignature is the DER-encoded certificate in hex format
+     */
+    private static void parseOriginalSignature(DetectionResult result) {
+        if (result.originalSignatureFromConfig == null || result.originalSignatureFromConfig.isEmpty()) {
+            return;
+        }
+
+        try {
+            // Convert hex string to byte array
+            String hex = result.originalSignatureFromConfig;
+            byte[] certBytes = new byte[hex.length() / 2];
+            for (int i = 0; i < certBytes.length; i++) {
+                certBytes[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+            }
+
+            // Parse X509Certificate
+            CertificateFactory certFactory = CertificateFactory.getInstance("X.509");
+            X509Certificate cert = (X509Certificate) certFactory.generateCertificate(
+                new ByteArrayInputStream(certBytes));
+
+            // Extract info
+            result.originalCertSubject = cert.getSubjectX500Principal().getName();
+            result.originalSignatureSha256 = bytesToHex(
+                MessageDigest.getInstance("SHA-256").digest(certBytes));
+
+            Log.i(TAG, "Parsed original signature - Subject: " + result.originalCertSubject);
+            Log.i(TAG, "Parsed original signature - SHA256: " + result.originalSignatureSha256);
+
+            // Add to indicators
+            result.detectedIndicators.add("Original cert subject: " + result.originalCertSubject);
+
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to parse original signature", e);
+        }
+    }
+
+    private static String bytesToHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : bytes) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
     }
 }
