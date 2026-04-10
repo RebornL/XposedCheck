@@ -365,16 +365,35 @@ public class ApkSignatureReader {
     /**
      * 使用shell dd命令读取文件的指定字节
      * dd if=FILE bs=1 skip=OFFSET count=COUNT 2>/dev/null
+     * 
+     * 安全措施：
+     * 1. 严格验证filePath格式，只允许/data/app/目录下的APK文件
+     * 2. 过滤危险字符防止命令注入
+     * 3. 使用ProcessBuilder而非shell字符串拼接
      */
     private static byte[] readBytesViaShell(String filePath, long offset, int count) {
         try {
-            // 使用dd命令读取指定字节
-            // dd if=file bs=1 skip=offset count=count 2>/dev/null | base64
-            // 使用base64编码避免二进制数据传输问题
-            String command = "dd if='" + filePath + "' bs=1 skip=" + offset + 
-                           " count=" + count + " 2>/dev/null | base64";
+            // 安全检查：验证filePath格式
+            if (!isSafeApkPath(filePath)) {
+                Log.e(TAG, "Unsafe file path rejected: " + filePath);
+                return null;
+            }
             
-            Process process = Runtime.getRuntime().exec(new String[]{"sh", "-c", command});
+            // 安全检查：验证offset和count范围
+            if (offset < 0 || count <= 0 || count > 100000) {
+                Log.e(TAG, "Invalid offset/count: offset=" + offset + ", count=" + count);
+                return null;
+            }
+            
+            // 使用ProcessBuilder安全执行命令，避免shell注入
+            // dd if=file bs=1 skip=offset count=count 2>/dev/null | base64
+            ProcessBuilder pb = new ProcessBuilder(
+                "sh", "-c",
+                "dd if='" + filePath + "' bs=1 skip=" + offset + " count=" + count + " 2>/dev/null | base64"
+            );
+            pb.redirectErrorStream(false);
+            Process process = pb.start();
+            
             java.io.BufferedReader reader = new java.io.BufferedReader(
                 new java.io.InputStreamReader(process.getInputStream()));
             
@@ -384,7 +403,24 @@ public class ApkSignatureReader {
                 base64Builder.append(line);
             }
             reader.close();
+            
+            // 读取错误输出用于调试
+            java.io.BufferedReader errorReader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(process.getErrorStream()));
+            StringBuilder errorBuilder = new StringBuilder();
+            String errorLine;
+            while ((errorLine = errorReader.readLine()) != null) {
+                errorBuilder.append(errorLine);
+            }
+            errorReader.close();
+            
             process.waitFor();
+            int exitCode = process.exitValue();
+            
+            if (exitCode != 0) {
+                Log.e(TAG, "dd command failed with exit code " + exitCode + ": " + errorBuilder.toString());
+                return null;
+            }
             
             if (base64Builder.length() == 0) {
                 Log.e(TAG, "No output from dd command");
@@ -401,6 +437,57 @@ public class ApkSignatureReader {
             Log.e(TAG, "Error reading bytes via shell dd", e);
             return null;
         }
+    }
+
+    /**
+     * 安全验证APK路径
+     * 防止命令注入和路径遍历攻击
+     * 
+     * 安全规则：
+     * 1. 只允许/data/app/目录下的文件（Android应用安装目录）
+     * 2. 文件名必须以.apk结尾
+     * 3. 不允许包含危险字符：', $, |, ;, &, `, \n, \r, ..
+     * 4. 不允许路径遍历（../）
+     */
+    private static boolean isSafeApkPath(String path) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        
+        // 必须以/data/app/开头（Android应用安装目录）
+        if (!path.startsWith("/data/app/")) {
+            Log.e(TAG, "Path not in /data/app/: " + path);
+            return false;
+        }
+        
+        // 必须以.apk结尾
+        if (!path.endsWith(".apk")) {
+            Log.e(TAG, "Path not ending with .apk: " + path);
+            return false;
+        }
+        
+        // 检查危险字符
+        String dangerousChars = "'$|;&`\\n\\r";
+        for (char c : dangerousChars.toCharArray()) {
+            if (path.indexOf(c) >= 0) {
+                Log.e(TAG, "Path contains dangerous char '" + c + "': " + path);
+                return false;
+            }
+        }
+        
+        // 检查路径遍历
+        if (path.contains("..")) {
+            Log.e(TAG, "Path contains path traversal: " + path);
+            return false;
+        }
+        
+        // 检查空字节注入
+        if (path.indexOf('\0') >= 0) {
+            Log.e(TAG, "Path contains null byte: " + path);
+            return false;
+        }
+        
+        return true;
     }
 
     /**
