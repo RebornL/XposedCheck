@@ -28,6 +28,10 @@ public class MainActivity extends AppCompatActivity {
     private TextView tvConfigJson;
     private Button btnCheck;
 
+    // Thread management - prevent leaks and re-entry
+    private Thread detectionThread = null;
+    private volatile boolean isActivityDestroyed = false;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -35,6 +39,18 @@ public class MainActivity extends AppCompatActivity {
 
         initViews();
         setupListeners();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        isActivityDestroyed = true;
+
+        // Interrupt running thread to prevent memory leak
+        if (detectionThread != null && detectionThread.isAlive()) {
+            detectionThread.interrupt();
+            Log.d(TAG, "Interrupted detection thread in onDestroy");
+        }
     }
 
     private void initViews() {
@@ -57,7 +73,16 @@ public class MainActivity extends AppCompatActivity {
     private void runDetection() {
         Log.d(TAG, "Starting detection...");
 
-        new Thread(() -> {
+        // Prevent re-entry: disable button while detection is running
+        if (detectionThread != null && detectionThread.isAlive()) {
+            Log.w(TAG, "Detection already running, ignoring click");
+            return;
+        }
+
+        btnCheck.setEnabled(false);
+        btnCheck.setText("Checking...");
+
+        detectionThread = new Thread(() -> {
             try {
                 // Pre-compute APK path and size once, share between signature reader and patch detector
                 // This avoids redundant shell calls (stat, getRealApkPath)
@@ -81,16 +106,31 @@ public class MainActivity extends AppCompatActivity {
                 boolean isXposedInstalled = PatchDetector.isXposedInstalled(this);
                 detectionResult.isXposedDetected = isXposedRunning || isXposedInstalled;
 
-                // Update UI
-                runOnUiThread(() -> updateUI(pmSignature, apkSignatures, detectionResult));
+                // Update UI only if activity is still alive
+                if (!isActivityDestroyed && !Thread.currentThread().isInterrupted()) {
+                    runOnUiThread(() -> {
+                        if (!isActivityDestroyed) {
+                            updateUI(pmSignature, apkSignatures, detectionResult);
+                            btnCheck.setEnabled(true);
+                            btnCheck.setText("Check Again");
+                        }
+                    });
+                }
 
             } catch (Exception e) {
                 Log.e(TAG, "Detection error", e);
-                runOnUiThread(() -> {
-                    tvDetectionStatus.setText("Error: " + e.getMessage());
-                });
+                if (!isActivityDestroyed && !Thread.currentThread().isInterrupted()) {
+                    runOnUiThread(() -> {
+                        if (!isActivityDestroyed) {
+                            tvDetectionStatus.setText("Error: " + e.getMessage());
+                            btnCheck.setEnabled(true);
+                            btnCheck.setText("Check Again");
+                        }
+                    });
+                }
             }
-        }).start();
+        });
+        detectionThread.start();
     }
 
     private void updateUI(

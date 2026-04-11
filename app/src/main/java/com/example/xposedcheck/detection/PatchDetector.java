@@ -5,6 +5,7 @@ import android.content.pm.ApplicationInfo;
 import android.util.Log;
 
 import com.example.xposedcheck.utils.ApkSignatureReader;
+import com.example.xposedcheck.utils.SecurityUtils;
 
 import org.json.JSONObject;
 
@@ -98,14 +99,14 @@ public class PatchDetector {
         result.detectedIndicators = new ArrayList<>();
 
         try {
-            // Get real APK path, bypassing potential hooks
-            String apkPath = precomputedApkPath != null ? precomputedApkPath : getRealApkPath(context);
+            // Get real APK path, bypassing potential hooks (use shared utility)
+            String apkPath = precomputedApkPath != null ? precomputedApkPath : SecurityUtils.getRealApkPath(context);
             Log.d(TAG, "Checking APK: " + apkPath);
 
             // CRITICAL: Get real APK size via shell command (bypasses Java hooks!)
             // LSPatch hooks File.length(), RandomAccessFile.length(), ZipFile etc.
             // But shell 'stat -c %s' uses native syscalls that can't be hooked from Java
-            long realFileSize = precomputedFileSize > 0 ? precomputedFileSize : getRealFileSizeFromShell(apkPath);
+            long realFileSize = precomputedFileSize > 0 ? precomputedFileSize : SecurityUtils.getRealFileSizeFromShell(apkPath);
             Log.i(TAG, "Real APK size from shell stat: " + realFileSize);
 
             // Get sizes from potentially hooked Java APIs
@@ -430,15 +431,20 @@ public class PatchDetector {
      */
     private static byte[] readBytesViaShellForCatalog(String filePath, long offset, int count) {
         try {
+            // Security check: validate path before shell execution
+            if (!SecurityUtils.isSafeApkPath(filePath)) {
+                Log.e(TAG, "Unsafe file path rejected: " + filePath);
+                return null;
+            }
+
             if (offset < 0 || count <= 0 || count > 10000000) {
                 Log.e(TAG, "Invalid offset/count: offset=" + offset + ", count=" + count);
                 return null;
             }
 
-            String safePath = filePath.replace("'", "'\\''");
             ProcessBuilder pb = new ProcessBuilder(
                 "sh", "-c",
-                "dd if='" + safePath + "' bs=1 skip=" + offset + " count=" + count + " 2>/dev/null | base64"
+                "dd if='" + filePath + "' bs=1 skip=" + offset + " count=" + count + " 2>/dev/null | base64"
             );
             pb.redirectErrorStream(false);
             Process process = pb.start();
@@ -450,7 +456,14 @@ public class PatchDetector {
                     base64Builder.append(line);
                 }
             }
-            process.waitFor();
+
+            // Wait with timeout (30 seconds)
+            boolean completed = process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS);
+            if (!completed) {
+                Log.w(TAG, "dd command timed out for catalog read");
+                process.destroyForcibly();
+                return null;
+            }
 
             if (process.exitValue() != 0) return null;
 
@@ -700,159 +713,6 @@ public class PatchDetector {
     }
 
     /**
-     * Get real file size using shell command (bypasses Java hooks)
-     * LSPatch hooks File.length(), RandomAccessFile.length() etc.
-     * But shell uses native Linux syscalls that can't be hooked from Java
-     * Prefer stat, fallback to ls -l
-     */
-    private static long getRealFileSizeFromShell(String filePath) {
-        // Method 1: 'stat -c %s' (preferred)
-        try {
-            Process process = Runtime.getRuntime().exec(new String[]{"stat", "-c", "%s", filePath});
-            java.io.BufferedReader reader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(process.getInputStream()));
-            String line = reader.readLine();
-            reader.close();
-            process.waitFor();
-
-            if (line != null) {
-                try {
-                    long size = Long.parseLong(line.trim());
-                    if (size > 0) {
-                        Log.d(TAG, "Parsed file size from stat: " + size + " bytes");
-                        return size;
-                    }
-                } catch (NumberFormatException e) {
-                    Log.d(TAG, "stat output parse failed: " + line + ", falling back to ls -l");
-                }
-            }
-        } catch (Exception e) {
-            Log.d(TAG, "stat command failed, falling back to ls -l: " + e.getMessage());
-        }
-
-        // Method 2: fallback to 'ls -l' parsing
-        try {
-            Process process = Runtime.getRuntime().exec(new String[]{"ls", "-l", filePath});
-            java.io.BufferedReader reader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(process.getInputStream()));
-            String line = reader.readLine();
-            reader.close();
-            process.waitFor();
-
-            if (line != null) {
-                String[] parts = line.trim().split("\\s+");
-                for (int i = 4; i < parts.length - 3; i++) {
-                    try {
-                        long size = Long.parseLong(parts[i]);
-                        if (size > 0) {
-                            Log.d(TAG, "Parsed file size from ls -l: " + size + " bytes");
-                            return size;
-                        }
-                    } catch (NumberFormatException ignored) {}
-                }
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to get file size from shell ls -l", e);
-        }
-        return 0;
-    }
-
-    /**
-     * Get real APK path, bypassing potential Npatch/LSPatch hooks
-     */
-    private static String getRealApkPath(Context context) {
-        // 方法1: 从/proc/self/maps获取真实路径（最可靠）
-        String realPath = getRealApkPathFromProcMaps();
-        if (realPath != null && !realPath.contains("/cache/npatch/") && !realPath.contains("/cache/lspatch/")) {
-            Log.i(TAG, "Got real APK path from /proc/self/maps: " + realPath);
-            return realPath;
-        }
-
-        // 方法2: 使用pm path命令
-        String codePath = context.getPackageCodePath();
-        Log.d(TAG, "getPackageCodePath returned: " + codePath);
-
-        if (codePath != null && (codePath.contains("/cache/npatch/") ||
-            codePath.contains("/cache/lspatch/") ||
-            codePath.contains("origin.apk"))) {
-            Log.d(TAG, "Detected fake APK path from patch framework, getting real path...");
-
-            try {
-                Process process = Runtime.getRuntime().exec(new String[]{"pm", "path", context.getPackageName()});
-                java.io.BufferedReader reader = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(process.getInputStream()));
-                String line = reader.readLine();
-                reader.close();
-                if (line != null && line.startsWith("package:")) {
-                    String path = line.substring(8);
-                    Log.d(TAG, "pm path returned real APK: " + path);
-                    return path;
-                }
-            } catch (Exception e) {
-                Log.e(TAG, "Failed to get real path via pm command", e);
-            }
-
-            try {
-                android.content.pm.ApplicationInfo appInfo = context.getApplicationInfo();
-                if (appInfo.sourceDir != null && !appInfo.sourceDir.contains("origin.apk")) {
-                    return appInfo.sourceDir;
-                }
-            } catch (Exception e) {
-                Log.e(TAG, "Failed to get ApplicationInfo", e);
-            }
-        }
-
-        return codePath;
-    }
-
-    /**
-     * 从/proc/self/maps获取真实APK路径
-     */
-    private static String getRealApkPathFromProcMaps() {
-        try {
-            java.io.BufferedReader reader = new java.io.BufferedReader(
-                new java.io.FileReader("/proc/self/maps"));
-            String line;
-            java.util.List<String> foundPaths = new java.util.ArrayList<>();
-
-            while ((line = reader.readLine()) != null) {
-                if (line.contains("base.apk")) {
-                    int pathStart = line.indexOf("/");
-                    if (pathStart > 0) {
-                        String path = line.substring(pathStart).trim();
-                        int apkEnd = path.indexOf("base.apk") + "base.apk".length();
-                        if (apkEnd > 0) {
-                            String apkPath = path.substring(0, apkEnd);
-                            if (!foundPaths.contains(apkPath)) {
-                                foundPaths.add(apkPath);
-                                Log.d(TAG, "Found APK in maps: " + apkPath);
-                            }
-                        }
-                    }
-                }
-            }
-            reader.close();
-
-            // 优先返回非npatch/lspatch缓存的路径
-            for (String path : foundPaths) {
-                if (!path.contains("/cache/npatch/") &&
-                    !path.contains("/cache/lspatch/") &&
-                    new File(path).exists()) {
-                    return path;
-                }
-            }
-
-            if (!foundPaths.isEmpty()) {
-                return foundPaths.get(0);
-            }
-
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to read /proc/self/maps", e);
-        }
-        return null;
-    }
-
-    /**
      * Parse originalSignature (hex string) from config into certificate info
      * originalSignature is the DER-encoded certificate in hex format
      */
@@ -884,6 +744,13 @@ public class PatchDetector {
 
             // Add to indicators
             result.detectedIndicators.add("Original cert subject: " + result.originalCertSubject);
+
+            // Check for NPatch signature certificate
+            if (result.originalCertSubject != null && result.originalCertSubject.contains("CN=NPatch")) {
+                Log.w(TAG, "NPatch certificate detected in originalSignature!");
+                result.isNPatched = true;
+                result.detectedIndicators.add("⚠️ NPatch certificate detected (CN=NPatch)");
+            }
 
         } catch (Exception e) {
             Log.e(TAG, "Failed to parse original signature", e);

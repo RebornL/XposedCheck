@@ -122,7 +122,7 @@ public class ApkSignatureReader {
     public static java.util.List<SignatureInfo> getSelfSignatureFromApk(Context context, String precomputedApkPath, long precomputedFileSize) {
         java.util.List<SignatureInfo> result = new java.util.ArrayList<>();
 
-        String apkPath = precomputedApkPath != null ? precomputedApkPath : getRealApkPath(context);
+        String apkPath = precomputedApkPath != null ? precomputedApkPath : SecurityUtils.getRealApkPath(context);
         Log.d(TAG, "Reading APK from: " + apkPath);
 
         if (apkPath == null) {
@@ -135,7 +135,7 @@ public class ApkSignatureReader {
         // ALL are hooked! Only shell commands (using kernel syscalls) can bypass Java hooks.
 
         // Step 1: Get real file size via shell (bypasses Java hooks)
-        long shellSize = precomputedFileSize > 0 ? precomputedFileSize : getRealFileSizeFromShell(apkPath);
+        long shellSize = precomputedFileSize > 0 ? precomputedFileSize : SecurityUtils.getRealFileSizeFromShell(apkPath);
         Log.i(TAG, "Real APK size from shell stat: " + shellSize);
         
         // Step 2: Get Java file size (may be hooked)
@@ -375,26 +375,27 @@ public class ApkSignatureReader {
     /**
      * 使用shell dd命令读取文件的指定字节
      * dd if=FILE bs=1 skip=OFFSET count=COUNT 2>/dev/null
-     * 
+     *
      * 安全措施：
-     * 1. 严格验证filePath格式，只允许/data/app/目录下的APK文件
+     * 1. 使用SecurityUtils验证filePath格式
      * 2. 过滤危险字符防止命令注入
      * 3. 使用ProcessBuilder而非shell字符串拼接
+     * 4. 30秒超时防止无限阻塞
      */
     private static byte[] readBytesViaShell(String filePath, long offset, int count) {
         try {
             // 安全检查：验证filePath格式
-            if (!isSafeApkPath(filePath)) {
+            if (!SecurityUtils.isSafeApkPath(filePath)) {
                 Log.e(TAG, "Unsafe file path rejected: " + filePath);
                 return null;
             }
-            
+
             // 安全检查：验证offset和count范围
             if (offset < 0 || count <= 0 || count > 100000) {
                 Log.e(TAG, "Invalid offset/count: offset=" + offset + ", count=" + count);
                 return null;
             }
-            
+
             // 使用ProcessBuilder安全执行命令，避免shell注入
             // dd if=file bs=1 skip=offset count=count 2>/dev/null | base64
             ProcessBuilder pb = new ProcessBuilder(
@@ -414,9 +415,14 @@ public class ApkSignatureReader {
             }
             reader.close();
 
-            // dd的stderr（如 "X+0 records in/out"）不需要读取，已用2>/dev/null抑制
+            // Wait with timeout (30 seconds)
+            boolean completed = process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS);
+            if (!completed) {
+                Log.w(TAG, "dd command timed out");
+                process.destroyForcibly();
+                return null;
+            }
 
-            process.waitFor();
             int exitCode = process.exitValue();
 
             if (exitCode != 0) {
@@ -434,66 +440,11 @@ public class ApkSignatureReader {
             byte[] data = android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT);
             Log.d(TAG, "Read " + data.length + " bytes via shell dd from offset " + offset);
             return data;
-            
+
         } catch (Exception e) {
             Log.e(TAG, "Error reading bytes via shell dd", e);
             return null;
         }
-    }
-
-    /**
-     * 安全验证APK路径
-     * 防止命令注入和路径遍历攻击
-     * 
-     * 安全规则：
-     * 1. 只允许/data/app/目录下的文件（Android应用安装目录）
-     * 2. 文件名必须以.apk结尾
-     * 3. 不允许包含危险字符：', $, |, ;, &, `, \n, \r, ..
-     * 4. 不允许路径遍历（../）
-     */
-    private static boolean isSafeApkPath(String path) {
-        if (path == null || path.isEmpty()) {
-            return false;
-        }
-        
-        // 必须以/data/app/开头（Android应用安装目录）
-        if (!path.startsWith("/data/app/")) {
-            Log.e(TAG, "Path not in /data/app/: " + path);
-            return false;
-        }
-        
-        // 必须以.apk结尾
-        if (!path.endsWith(".apk")) {
-            Log.e(TAG, "Path not ending with .apk: " + path);
-            return false;
-        }
-        
-        // 检查危险字符：'$, |, ;, &, `, 换行, 回车
-        for (char c : "'$|;&`".toCharArray()) {
-            if (path.indexOf(c) >= 0) {
-                Log.e(TAG, "Path contains dangerous char '" + c + "': " + path);
-                return false;
-            }
-        }
-        // 检查换行符和回车符（真实控制字符）
-        if (path.indexOf('\n') >= 0 || path.indexOf('\r') >= 0) {
-            Log.e(TAG, "Path contains newline/CR character: " + path);
-            return false;
-        }
-        
-        // 检查路径遍历
-        if (path.contains("..")) {
-            Log.e(TAG, "Path contains path traversal: " + path);
-            return false;
-        }
-        
-        // 检查空字节注入
-        if (path.indexOf('\0') >= 0) {
-            Log.e(TAG, "Path contains null byte: " + path);
-            return false;
-        }
-        
-        return true;
     }
 
     /**
@@ -1043,152 +994,12 @@ public class ApkSignatureReader {
     }
 
     /**
-     * 使用shell命令获取真实文件大小（绕过Java Hook）
-     * LSPatch Hook了File.length()和RandomAccessFile.length()
-     * 但shell使用内核syscall，无法被Java层Hook
-     * 优先使用stat，fallback到ls -l解析
-     */
-    private static long getRealFileSizeFromShell(String filePath) {
-        // 方法1: 优先使用 'stat -c %s'（更可靠）
-        try {
-            Process process = Runtime.getRuntime().exec(new String[]{"stat", "-c", "%s", filePath});
-            java.io.BufferedReader reader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(process.getInputStream()));
-            String line = reader.readLine();
-            reader.close();
-            process.waitFor();
-
-            if (line != null) {
-                try {
-                    long size = Long.parseLong(line.trim());
-                    if (size > 0) {
-                        Log.d(TAG, "Parsed file size from stat: " + size);
-                        return size;
-                    }
-                } catch (NumberFormatException e) {
-                    Log.d(TAG, "stat output parse failed: " + line + ", falling back to ls -l");
-                }
-            }
-        } catch (Exception e) {
-            Log.d(TAG, "stat command failed, falling back to ls -l: " + e.getMessage());
-        }
-
-        // 方法2: fallback到 'ls -l' 解析
-        try {
-            Process process = Runtime.getRuntime().exec(new String[]{"ls", "-l", filePath});
-            java.io.BufferedReader reader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(process.getInputStream()));
-            String line = reader.readLine();
-            reader.close();
-            process.waitFor();
-
-            if (line != null) {
-                String[] parts = line.trim().split("\\s+");
-                // ls -l output: permissions links owner group size date time name
-                for (int i = 4; i < parts.length - 3; i++) {
-                    try {
-                        long size = Long.parseLong(parts[i]);
-                        if (size > 0) {
-                            Log.d(TAG, "Parsed file size from ls -l: " + size);
-                            return size;
-                        }
-                    } catch (NumberFormatException ignored) {}
-                }
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to get file size from shell ls -l", e);
-        }
-        return 0;
-    }
-
-    /**
      * 获取真实APK路径，绕过NPatch/LSPatch Hook
      * Public: exposed for sharing with MainActivity/PatchDetector to avoid redundant lookups
+     * Now delegates to SecurityUtils for centralized implementation.
      */
     public static String getRealApkPath(Context context) {
-        // 方法1: 从/proc/self/maps获取真实路径
-        String realPath = getRealApkPathFromProcMaps();
-        if (realPath != null && !realPath.contains("/cache/npatch/") && !realPath.contains("/cache/lspatch/")) {
-            Log.i(TAG, "Got real APK path from /proc/self/maps: " + realPath);
-            return realPath;
-        }
-
-        // 方法2: 使用pm path命令
-        try {
-            Process process = Runtime.getRuntime().exec(new String[]{"pm", "path", context.getPackageName()});
-            java.io.BufferedReader reader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(process.getInputStream()));
-            String line = reader.readLine();
-            reader.close();
-            if (line != null && line.startsWith("package:")) {
-                String path = line.substring(8);
-                Log.i(TAG, "Got APK path from pm command: " + path);
-                return path;
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "pm path command failed", e);
-        }
-
-        // 方法3: 使用sourceDir
-        try {
-            String sourceDir = context.getApplicationInfo().sourceDir;
-            if (sourceDir != null && !sourceDir.contains("origin.apk")) {
-                return sourceDir;
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "getApplicationInfo failed", e);
-        }
-
-        // 方法4: 使用getPackageCodePath
-        return context.getPackageCodePath();
-    }
-
-    /**
-     * 从/proc/self/maps获取真实APK路径
-     */
-    private static String getRealApkPathFromProcMaps() {
-        try {
-            java.io.BufferedReader reader = new java.io.BufferedReader(
-                new java.io.FileReader("/proc/self/maps"));
-            String line;
-            java.util.List<String> foundPaths = new java.util.ArrayList<>();
-
-            while ((line = reader.readLine()) != null) {
-                if (line.contains("base.apk")) {
-                    int pathStart = line.indexOf("/");
-                    if (pathStart > 0) {
-                        String path = line.substring(pathStart).trim();
-                        int apkEnd = path.indexOf("base.apk") + "base.apk".length();
-                        if (apkEnd > 0) {
-                            String apkPath = path.substring(0, apkEnd);
-                            if (!foundPaths.contains(apkPath)) {
-                                foundPaths.add(apkPath);
-                                Log.d(TAG, "Found APK in maps: " + apkPath);
-                            }
-                        }
-                    }
-                }
-            }
-            reader.close();
-
-            // 优先返回非npatch/lspatch缓存的路径
-            for (String path : foundPaths) {
-                if (!path.contains("/cache/npatch/") &&
-                    !path.contains("/cache/lspatch/") &&
-                    new File(path).exists()) {
-                    return path;
-                }
-            }
-
-            // 如果只有缓存路径
-            if (!foundPaths.isEmpty()) {
-                return foundPaths.get(0);
-            }
-
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to read /proc/self/maps", e);
-        }
-        return null;
+        return SecurityUtils.getRealApkPath(context);
     }
 
     /**
