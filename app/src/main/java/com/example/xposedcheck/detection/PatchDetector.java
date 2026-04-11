@@ -286,11 +286,13 @@ public class PatchDetector {
         }
 
         /**
-         * Quick existence check — no file data read.
+         * Quick existence check — no file data read. Caches not-found results.
          */
         boolean findFile(String fileName) {
-            if (entries.containsKey(fileName)) return true;
-            return getEntryInfo(fileName, false) != null;
+            if (entries.containsKey(fileName)) {
+                return entries.get(fileName) != null;
+            }
+            return getEntryInfo(fileName, true) != null;
         }
 
         /**
@@ -351,12 +353,7 @@ public class PatchDetector {
 
                 byte[] nameBytes = new byte[nameLen];
                 System.arraycopy(cdData, (int) pos + 46, nameBytes, 0, nameLen);
-                String name;
-                try {
-                    name = new String(nameBytes, "UTF-8");
-                } catch (java.io.UnsupportedEncodingException e) {
-                    name = new String(nameBytes);
-                }
+                String name = new String(nameBytes, java.nio.charset.StandardCharsets.UTF_8);
 
                 if (name.equals(fileName)) {
                     ZipEntryInfo info = new ZipEntryInfo();
@@ -445,15 +442,14 @@ public class PatchDetector {
             );
             pb.redirectErrorStream(false);
             Process process = pb.start();
-
-            java.io.BufferedReader reader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(process.getInputStream()));
             StringBuilder base64Builder = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) {
-                base64Builder.append(line);
+            try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(process.getInputStream()))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    base64Builder.append(line);
+                }
             }
-            reader.close();
             process.waitFor();
 
             if (process.exitValue() != 0) return null;
