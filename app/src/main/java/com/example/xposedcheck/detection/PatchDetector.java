@@ -84,24 +84,37 @@ public class PatchDetector {
      * Detect if the app has been patched by LSPatch or Npatch
      */
     public static DetectionResult detectPatching(Context context) {
+        return detectPatching(context, null, 0);
+    }
+
+    /**
+     * Detect if the app has been patched by LSPatch or Npatch
+     * @param context Application context
+     * @param precomputedApkPath Pre-computed APK path (can be shared with signature reader to avoid redundant lookups)
+     * @param precomputedFileSize Pre-computed file size from shell (pass 0 to compute internally)
+     */
+    public static DetectionResult detectPatching(Context context, String precomputedApkPath, long precomputedFileSize) {
         DetectionResult result = new DetectionResult();
         result.detectedIndicators = new ArrayList<>();
 
         try {
             // Get real APK path, bypassing potential hooks
-            String apkPath = getRealApkPath(context);
+            String apkPath = precomputedApkPath != null ? precomputedApkPath : getRealApkPath(context);
             Log.d(TAG, "Checking APK: " + apkPath);
 
             // CRITICAL: Get real APK size via shell command (bypasses Java hooks!)
             // LSPatch hooks File.length(), RandomAccessFile.length(), ZipFile etc.
-            // But shell 'ls -l' uses native syscalls that can't be hooked from Java
-            long realFileSize = getRealFileSizeFromShell(apkPath);
-            Log.i(TAG, "Real APK size from shell ls: " + realFileSize);
+            // But shell 'stat -c %s' uses native syscalls that can't be hooked from Java
+            long realFileSize = precomputedFileSize > 0 ? precomputedFileSize : getRealFileSizeFromShell(apkPath);
+            Log.i(TAG, "Real APK size from shell stat: " + realFileSize);
 
             // Get sizes from potentially hooked Java APIs
             File apkFile = new File(apkPath);
             long javaFileSize = apkFile.length();
             Log.i(TAG, "File.length() size: " + javaFileSize);
+
+            // Track whether file hook was detected (LSPatch may silently hook ZipFile without throwing)
+            boolean fileHookDetected = false;
 
             try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(apkPath, "r")) {
                 long rafSize = raf.length();
@@ -111,6 +124,7 @@ public class PatchDetector {
                 // Real APK size is larger (contains lspatch assets + origin.apk)
                 // Hooked APIs return smaller size (just origin.apk content)
                 if (realFileSize > 0 && (javaFileSize < realFileSize || rafSize < realFileSize)) {
+                    fileHookDetected = true;
                     result.isLSPatched = true;
                     result.detectedIndicators.add("⚠️ LSPatch FILE HOOK DETECTED!");
                     result.detectedIndicators.add("Real size (shell): " + realFileSize + " bytes");
@@ -124,12 +138,20 @@ public class PatchDetector {
                 Log.e(TAG, "Error comparing file sizes", e);
             }
 
-            // Try to read patch config (may fail if ZipFile is also hooked)
+            // Try to read patch config via ZipFile (may be silently hooked by LSPatch)
+            boolean zipFileFoundAnything = false;
             try (ZipFile zipFile = new ZipFile(apkPath)) {
                 checkLSPatch(zipFile, result);
                 checkNpatch(zipFile, result);
+                zipFileFoundAnything = result.isLSPatched || result.isNPatched;
             } catch (Exception e) {
                 Log.e(TAG, "ZipFile method failed", e);
+            }
+
+            // If file hook was detected but ZipFile found nothing, supplement with direct read
+            // LSPatch silently hooks ZipFile to hide patched assets (no exception thrown)
+            if (fileHookDetected && !zipFileFoundAnything) {
+                Log.d(TAG, "ZipFile found nothing but file hook detected - using direct read supplement");
                 detectPatchingByDirectRead(apkPath, result, realFileSize);
             }
 
@@ -144,14 +166,14 @@ public class PatchDetector {
     /**
      * Direct read APK file to detect patching (bypasses ZipFile hooks)
      * Similar approach to reading APK signature from V2 block
-     * @param actualFileSize The real APK size from File.length() (may differ from RAF due to LSPatch hook)
+     * @param apkPath Path to the APK file
+     * @param result Detection result to populate
+     * @param realFileSize The REAL APK size obtained from shell stat (bypasses Java hooks)
      */
-    private static void detectPatchingByDirectRead(String apkPath, DetectionResult result, long actualFileSize) {
+    private static void detectPatchingByDirectRead(String apkPath, DetectionResult result, long realFileSize) {
         try {
-            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(apkPath, "r");
-
             // First check for LSPatch config.json
-            byte[] lspatchConfig = extractFileFromZip(raf, "assets/lspatch/config.json");
+            byte[] lspatchConfig = extractFileFromZip(apkPath, "assets/lspatch/config.json", realFileSize);
             if (lspatchConfig != null) {
                 result.isLSPatched = true;
                 result.detectedIndicators.add("LSPatch config found (direct read)");
@@ -174,22 +196,21 @@ public class PatchDetector {
             }
 
             // Check for LSPatch loader.dex
-            byte[] loader = extractFileFromZip(raf, "assets/lspatch/loader.dex");
+            byte[] loader = extractFileFromZip(apkPath, "assets/lspatch/loader.dex", realFileSize);
             if (loader != null) {
                 result.detectedIndicators.add("LSPatch loader.dex found (direct read)");
                 result.isLSPatched = true;
             }
 
             // Check for LSPatch origin.apk
-            byte[] origin = extractFileFromZip(raf, "assets/lspatch/origin.apk");
+            byte[] origin = extractFileFromZip(apkPath, "assets/lspatch/origin.apk", realFileSize);
             if (origin != null) {
                 result.detectedIndicators.add("LSPatch origin.apk found (direct read)");
                 result.isLSPatched = true;
             }
 
             // Check for Npatch config.json
-            raf.seek(0);
-            byte[] npatchConfig = extractFileFromZip(raf, "assets/npatch/config.json");
+            byte[] npatchConfig = extractFileFromZip(apkPath, "assets/npatch/config.json", realFileSize);
             if (npatchConfig != null) {
                 result.isNPatched = true;
                 result.detectedIndicators.add("Npatch config found (direct read)");
@@ -211,14 +232,11 @@ public class PatchDetector {
             }
 
             // Check for Npatch loader.dex
-            raf.seek(0);
-            byte[] npatchLoader = extractFileFromZip(raf, "assets/npatch/loader.dex");
+            byte[] npatchLoader = extractFileFromZip(apkPath, "assets/npatch/loader.dex", realFileSize);
             if (npatchLoader != null) {
                 result.detectedIndicators.add("Npatch loader.dex found (direct read)");
                 result.isNPatched = true;
             }
-
-            raf.close();
 
             Log.i(TAG, "Detection result: LSPatch=" + result.isLSPatched + ", Npatch=" + result.isNPatched);
 
@@ -235,28 +253,45 @@ public class PatchDetector {
     }
 
     /**
-     * Extract a file from ZIP using direct file reading (no ZipFile class)
-     * This bypasses potential ZipFile hooks by LSPatch
+     * Extract a file from ZIP using shell-based raw file reading (bypasses all Java hooks)
+     * LSPatch sigBypassLevel=2 hooks RAF, ZipFile, FileInputStream, etc.
+     * Shell dd uses kernel syscalls that cannot be hooked from Java.
+     * @param apkPath Path to the APK file
+     * @param fileName Target file path within the ZIP
+     * @param realFileSize The REAL file size from shell stat (bypasses Java hooks)
      */
-    private static byte[] extractFileFromZip(java.io.RandomAccessFile raf, String fileName) {
+    private static byte[] extractFileFromZip(String apkPath, String fileName, long realFileSize) {
         try {
-            long fileLength = raf.length();
-            Log.d(TAG, "Extracting " + fileName + " from APK, size: " + fileLength);
+            Log.d(TAG, "Extracting " + fileName + " from APK via shell dd, real size: " + realFileSize);
 
-            // Find End of Central Directory (EOCD)
+            if (realFileSize <= 0) {
+                Log.e(TAG, "Invalid file size for shell extract");
+                return null;
+            }
+
+            // Find End of Central Directory (EOCD) via shell read
             // EOCD signature: 0x06054b50 (little-endian: 50 4B 05 06)
             long eocdOffset = -1;
-            byte[] buffer = new byte[4];
+            int eocdLocalOffset = -1;
 
-            // Search from end of file backwards
-            long searchStart = Math.max(0, fileLength - 65557); // Max comment length + EOCD size
-            for (long i = fileLength - 22; i >= searchStart; i--) {
-                raf.seek(i);
-                raf.readFully(buffer);
-                // Check for EOCD signature in little-endian
-                if (buffer[0] == 0x50 && buffer[1] == 0x4B && buffer[2] == 0x05 && buffer[3] == 0x06) {
-                    eocdOffset = i;
-                    Log.d(TAG, "Found EOCD at offset: " + i);
+            // Read the tail of the file (max EOCD search range + EOCD minimum size)
+            int eocdSearchRange = 65557 + 22;
+            long readStart = Math.max(0, realFileSize - eocdSearchRange);
+            int readLength = (int)(realFileSize - readStart);
+
+            byte[] tailData = readBytesViaShell(apkPath, readStart, readLength);
+            if (tailData == null || tailData.length < 22) {
+                Log.e(TAG, "Failed to read APK tail via shell");
+                return null;
+            }
+
+            // Search for EOCD signature in the tail data
+            for (int i = tailData.length - 22; i >= 0; i--) {
+                if (tailData[i] == 0x50 && tailData[i+1] == 0x4b &&
+                    tailData[i+2] == 0x05 && tailData[i+3] == 0x06) {
+                    eocdOffset = readStart + i;
+                    eocdLocalOffset = i;
+                    Log.d(TAG, "Found EOCD at offset: " + eocdOffset);
                     break;
                 }
             }
@@ -266,84 +301,108 @@ public class PatchDetector {
                 return null;
             }
 
-            // Read Central Directory offset and size from EOCD
-            // EOCD format: signature(4) + disk(2+2) + entries(2+2) + size(4) + offset(4) + commentLen(2)
-            raf.seek(eocdOffset + 16);
-            long cdOffset = readUInt32LE(raf);
-            long cdSize = readUInt32LE(raf);
+            // Read Central Directory offset and size from EOCD via separate shell read
+            // EOCD format (minimum 22 bytes):
+            //   0-3:   signature (0x06054b50)
+            //   4-5:   disk number
+            //   6-7:   disk with central directory
+            //   8-9:   entries on this disk
+            //   10-11: total entries
+            //   12-15: central directory size
+            //   16-19: central directory file offset
+            //   20-21: comment length
+            // Read 24 bytes to safely read both CD offset and size
+            byte[] eocdFull = readBytesViaShell(apkPath, eocdOffset, 24);
+            if (eocdFull == null || eocdFull.length < 20) {
+                Log.e(TAG, "Failed to read full EOCD, got " + (eocdFull == null ? 0 : eocdFull.length) + " bytes");
+                return null;
+            }
+            long cdSize = eocdFull.length >= 16 ? readUInt32LE(eocdFull, 12) : 0;
+            long cdOffset = eocdFull.length >= 20 ? readUInt32LE(eocdFull, 16) : 0;
 
-            Log.d(TAG, "CD offset: " + cdOffset + ", size: " + cdSize);
+            Log.d(TAG, "CD offset: " + cdOffset + ", size: " + cdSize + " (got " + eocdFull.length + " EOCD bytes)");
 
-            // Parse Central Directory entries
-            long pos = cdOffset;
-            long cdEnd = cdOffset + cdSize;
+            // Read entire Central Directory via shell
+            if (cdSize <= 0 || cdSize > 10000000) {
+                Log.e(TAG, "Invalid CD size: " + cdSize);
+                return null;
+            }
+
+            byte[] cdData = readBytesViaShell(apkPath, cdOffset, (int) cdSize);
+            if (cdData == null) {
+                Log.e(TAG, "Failed to read Central Directory via shell");
+                return null;
+            }
+            Log.d(TAG, "Read " + cdData.length + " bytes of Central Directory");
+
+            // Parse Central Directory entries from memory
+            long pos = 0;
+            long cdEnd = cdSize;
 
             while (pos < cdEnd - 46) {
-                raf.seek(pos);
-
                 // Check Central Directory entry signature (0x02014b50)
-                long sig = readUInt32LE(raf);
+                long sig = readUInt32LE(cdData, (int) pos);
                 if (sig != 0x02014b50L) {
                     Log.d(TAG, "Invalid CD signature at " + pos + ": " + Long.toHexString(sig));
                     break;
                 }
 
-                // Read fixed-size fields (skip to name length)
-                raf.seek(pos + 28);
-                int nameLen = readUInt16LE(raf);
-                int extraLen = readUInt16LE(raf);
-                int commentLen = readUInt16LE(raf);
+                // Read fields from CD entry
+                int nameLen = readUInt16LE(cdData, (int) pos + 28);
+                int extraLen = readUInt16LE(cdData, (int) pos + 30);
+                int commentLen = readUInt16LE(cdData, (int) pos + 32);
+                int compression = readUInt16LE(cdData, (int) pos + 10);
+                long compressedSize = readUInt32LE(cdData, (int) pos + 20);
+                long uncompressedSize = readUInt32LE(cdData, (int) pos + 24);
+                long localHeaderOffset = readUInt32LE(cdData, (int) pos + 42);
 
-                // Read compression method and sizes
-                raf.seek(pos + 10);
-                int compression = readUInt16LE(raf);
-                raf.seek(pos + 20);
-                long compressedSize = readUInt32LE(raf);
-                long uncompressedSize = readUInt32LE(raf);
-
-                // Read local header offset
-                raf.seek(pos + 42);
-                long localHeaderOffset = readUInt32LE(raf);
-
-                // Read filename
-                raf.seek(pos + 46);
+                // Read filename from CD entry
+                if (pos + 46 + nameLen > cdData.length) {
+                    Log.e(TAG, "CD entry name out of bounds");
+                    break;
+                }
                 byte[] nameBytes = new byte[nameLen];
-                raf.readFully(nameBytes);
+                System.arraycopy(cdData, (int) pos + 46, nameBytes, 0, nameLen);
                 String name = new String(nameBytes, "UTF-8");
 
                 // Check if this is our target file
                 if (name.equals(fileName)) {
                     Log.i(TAG, "Found target file: " + name + " at local offset: " + localHeaderOffset);
 
-                    // Read from local file header
-                    raf.seek(localHeaderOffset);
-                    long localSig = readUInt32LE(raf);
+                    // Read local file header via shell
+                    byte[] localHeader = readBytesViaShell(apkPath, localHeaderOffset, 30);
+                    if (localHeader == null || localHeader.length < 30) {
+                        Log.e(TAG, "Failed to read local header");
+                        return null;
+                    }
+
+                    long localSig = readUInt32LE(localHeader, 0);
                     if (localSig != 0x04034b50L) {
                         Log.e(TAG, "Invalid local header signature: " + Long.toHexString(localSig));
                         return null;
                     }
 
-                    // Read local header fields
-                    raf.seek(localHeaderOffset + 8);
-                    int localCompression = readUInt16LE(raf);
-                    raf.seek(localHeaderOffset + 18);
-                    long localCompressedSize = readUInt32LE(raf);
-                    raf.seek(localHeaderOffset + 26);
-                    int localNameLen = readUInt16LE(raf);
-                    int localExtraLen = readUInt16LE(raf);
+                    int localCompression = readUInt16LE(localHeader, 8);
+                    long localCompressedSize = readUInt32LE(localHeader, 20);
+                    int localNameLen = readUInt16LE(localHeader, 26);
+                    int localExtraLen = readUInt16LE(localHeader, 28);
 
-                    long dataSize = localCompressedSize;
-                    if (dataSize == 0) {
-                        dataSize = compressedSize;
-                    }
+                    long dataSize = localCompressedSize > 0 ? localCompressedSize : compressedSize;
 
                     Log.d(TAG, "File compression: " + localCompression + ", size: " + dataSize);
 
-                    // Skip to file data
-                    raf.seek(localHeaderOffset + 30 + localNameLen + localExtraLen);
+                    if (dataSize <= 0 || dataSize > 10000000) {
+                        Log.e(TAG, "Invalid data size: " + dataSize);
+                        return null;
+                    }
 
-                    byte[] data = new byte[(int) dataSize];
-                    raf.readFully(data);
+                    // Read file data via shell
+                    long dataOffset = localHeaderOffset + 30 + localNameLen + localExtraLen;
+                    byte[] data = readBytesViaShell(apkPath, dataOffset, (int) dataSize);
+                    if (data == null) {
+                        Log.e(TAG, "Failed to read file data via shell");
+                        return null;
+                    }
 
                     // Decompress if needed
                     if (localCompression == 8) { // DEFLATE
@@ -364,7 +423,7 @@ public class PatchDetector {
                     }
                 }
 
-                // Move to next entry
+                // Move to next CD entry
                 pos += 46 + nameLen + extraLen + commentLen;
             }
 
@@ -374,19 +433,74 @@ public class PatchDetector {
         return null;
     }
 
-    private static long readUInt32LE(java.io.RandomAccessFile raf) throws Exception {
-        byte[] bytes = new byte[4];
-        raf.readFully(bytes);
-        return (bytes[0] & 0xFFL) |
-               ((bytes[1] & 0xFFL) << 8) |
-               ((bytes[2] & 0xFFL) << 16) |
-               ((bytes[3] & 0xFFL) << 24);
+    /**
+     * Read bytes from a file using shell dd command (bypasses all Java file hooks)
+     * LSPatch sigBypassLevel=2 hooks all Java file APIs but cannot hook shell commands
+     * Uses base64 pipe to safely transfer binary data
+     */
+    private static byte[] readBytesViaShell(String filePath, long offset, int count) {
+        try {
+            if (offset < 0 || count <= 0 || count > 10000000) {
+                Log.e(TAG, "Invalid offset/count: offset=" + offset + ", count=" + count);
+                return null;
+            }
+
+            // Escape single quotes in file path for safety
+            String safePath = filePath.replace("'", "'\\''");
+
+            ProcessBuilder pb = new ProcessBuilder(
+                "sh", "-c",
+                "dd if='" + safePath + "' bs=1 skip=" + offset + " count=" + count + " 2>/dev/null | base64"
+            );
+            pb.redirectErrorStream(false);
+            Process process = pb.start();
+
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(process.getInputStream()));
+            StringBuilder base64Builder = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                base64Builder.append(line);
+            }
+            reader.close();
+            process.waitFor();
+
+            if (process.exitValue() != 0) {
+                Log.e(TAG, "dd command failed");
+                return null;
+            }
+
+            String base64Data = base64Builder.toString().trim();
+            if (base64Data.isEmpty()) {
+                Log.e(TAG, "No output from dd command");
+                return null;
+            }
+
+            byte[] data = android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT);
+            Log.d(TAG, "Read " + data.length + " bytes via shell dd from offset " + offset);
+            return data;
+
+        } catch (Exception e) {
+            Log.e(TAG, "Error reading bytes via shell dd", e);
+            return null;
+        }
     }
 
-    private static int readUInt16LE(java.io.RandomAccessFile raf) throws Exception {
-        byte[] bytes = new byte[2];
-        raf.readFully(bytes);
-        return (bytes[0] & 0xFF) | ((bytes[1] & 0xFF) << 8);
+    /**
+     * Read 4-byte little-endian unsigned int from byte array
+     */
+    private static long readUInt32LE(byte[] data, int offset) {
+        return (data[offset] & 0xFFL) |
+               ((data[offset + 1] & 0xFFL) << 8) |
+               ((data[offset + 2] & 0xFFL) << 16) |
+               ((data[offset + 3] & 0xFFL) << 24);
+    }
+
+    /**
+     * Read 2-byte little-endian unsigned short from byte array
+     */
+    private static int readUInt16LE(byte[] data, int offset) {
+        return (data[offset] & 0xFF) | ((data[offset + 1] & 0xFF) << 8);
     }
 
     private static void checkLSPatch(ZipFile zipFile, DetectionResult result) {
@@ -611,11 +725,36 @@ public class PatchDetector {
     /**
      * Get real file size using shell command (bypasses Java hooks)
      * LSPatch hooks File.length(), RandomAccessFile.length() etc.
-     * But shell 'ls -l' uses native Linux syscalls that can't be hooked from Java
+     * But shell uses native Linux syscalls that can't be hooked from Java
+     * Prefer stat, fallback to ls -l
      */
     private static long getRealFileSizeFromShell(String filePath) {
+        // Method 1: 'stat -c %s' (preferred)
         try {
-            // Use 'ls -l' to get file size - this uses native syscall
+            Process process = Runtime.getRuntime().exec(new String[]{"stat", "-c", "%s", filePath});
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(process.getInputStream()));
+            String line = reader.readLine();
+            reader.close();
+            process.waitFor();
+
+            if (line != null) {
+                try {
+                    long size = Long.parseLong(line.trim());
+                    if (size > 0) {
+                        Log.d(TAG, "Parsed file size from stat: " + size + " bytes");
+                        return size;
+                    }
+                } catch (NumberFormatException e) {
+                    Log.d(TAG, "stat output parse failed: " + line + ", falling back to ls -l");
+                }
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "stat command failed, falling back to ls -l: " + e.getMessage());
+        }
+
+        // Method 2: fallback to 'ls -l' parsing
+        try {
             Process process = Runtime.getRuntime().exec(new String[]{"ls", "-l", filePath});
             java.io.BufferedReader reader = new java.io.BufferedReader(
                 new java.io.InputStreamReader(process.getInputStream()));
@@ -624,24 +763,19 @@ public class PatchDetector {
             process.waitFor();
 
             if (line != null) {
-                // Parse ls output: "-rw-r--r-- 1 user group SIZE DATE TIME NAME"
                 String[] parts = line.trim().split("\\s+");
-                if (parts.length >= 5) {
-                    // Size is typically at index 4 (after permissions, links, owner, group)
-                    // But may vary, so find the numeric size before the date
-                    for (int i = 4; i < parts.length - 3; i++) {
-                        try {
-                            long size = Long.parseLong(parts[i]);
-                            if (size > 0) {
-                                Log.d(TAG, "Parsed file size from ls: " + size + " bytes");
-                                return size;
-                            }
-                        } catch (NumberFormatException ignored) {}
-                    }
+                for (int i = 4; i < parts.length - 3; i++) {
+                    try {
+                        long size = Long.parseLong(parts[i]);
+                        if (size > 0) {
+                            Log.d(TAG, "Parsed file size from ls -l: " + size + " bytes");
+                            return size;
+                        }
+                    } catch (NumberFormatException ignored) {}
                 }
             }
         } catch (Exception e) {
-            Log.e(TAG, "Failed to get file size from shell", e);
+            Log.e(TAG, "Failed to get file size from shell ls -l", e);
         }
         return 0;
     }
@@ -667,7 +801,7 @@ public class PatchDetector {
             Log.d(TAG, "Detected fake APK path from patch framework, getting real path...");
 
             try {
-                Process process = Runtime.getRuntime().exec("pm path " + context.getPackageName());
+                Process process = Runtime.getRuntime().exec(new String[]{"pm", "path", context.getPackageName()});
                 java.io.BufferedReader reader = new java.io.BufferedReader(
                     new java.io.InputStreamReader(process.getInputStream()));
                 String line = reader.readLine();
@@ -779,11 +913,15 @@ public class PatchDetector {
         }
     }
 
+    private static final char[] HEX_ARRAY = "0123456789abcdef".toCharArray();
+
     private static String bytesToHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder();
-        for (byte b : bytes) {
-            sb.append(String.format("%02x", b));
+        char[] hexChars = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            hexChars[i * 2] = HEX_ARRAY[v >>> 4];
+            hexChars[i * 2 + 1] = HEX_ARRAY[v & 0x0F];
         }
-        return sb.toString();
+        return new String(hexChars);
     }
 }

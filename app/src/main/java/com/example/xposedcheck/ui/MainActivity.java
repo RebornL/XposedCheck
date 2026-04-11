@@ -59,16 +59,22 @@ public class MainActivity extends AppCompatActivity {
 
         new Thread(() -> {
             try {
+                // Pre-compute APK path and size once, share between signature reader and patch detector
+                // This avoids redundant shell calls (stat, getRealApkPath)
+                String sharedApkPath = ApkSignatureReader.getRealApkPath(this);
+                long sharedFileSize = 0; // Will be computed by the first caller that needs it
+
                 // Get signatures from different sources
                 ApkSignatureReader.SignatureInfo pmSignature =
                     ApkSignatureReader.getSignatureFromPackageManager(this);
 
                 List<ApkSignatureReader.SignatureInfo> apkSignatures =
-                    ApkSignatureReader.getSelfSignatureFromApk(this);
+                    ApkSignatureReader.getSelfSignatureFromApk(this, sharedApkPath, sharedFileSize);
 
-                // Detect patching
+                // Detect patching - share the APK path with patch detector
+                // The patch detector will compute the size if not provided
                 PatchDetector.DetectionResult detectionResult =
-                    PatchDetector.detectPatching(this);
+                    PatchDetector.detectPatching(this, sharedApkPath, sharedFileSize);
 
                 // Check if running under Xposed
                 boolean isXposedRunning = PatchDetector.isRunningUnderXposed();

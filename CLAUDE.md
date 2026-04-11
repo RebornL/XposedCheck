@@ -11,6 +11,7 @@ Android Xposed/LSPatch/Npatch detection app. Detects runtime tampering by compar
 - **Local**: ADB and Gradle configured
 - **Test Device**: Android phone connected for debugging
 - **Run/Debug**: Use standard Gradle commands via ADB
+- **apksigner**: D:\Software\Android\Sdk\build-tools\36.1.0\apksigner.bat
 
 ## Test APKs
 

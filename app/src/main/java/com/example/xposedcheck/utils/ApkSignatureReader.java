@@ -110,9 +110,19 @@ public class ApkSignatureReader {
      * 直接从APK文件获取签名（绕过PM Hook）
      */
     public static java.util.List<SignatureInfo> getSelfSignatureFromApk(Context context) {
+        return getSelfSignatureFromApk(context, null, 0);
+    }
+
+    /**
+     * 直接从APK文件获取签名（绕过PM Hook）
+     * @param context Application context
+     * @param precomputedApkPath Pre-computed APK path (can be shared with patch detector to avoid redundant lookups)
+     * @param precomputedFileSize Pre-computed file size from shell (pass 0 to compute internally)
+     */
+    public static java.util.List<SignatureInfo> getSelfSignatureFromApk(Context context, String precomputedApkPath, long precomputedFileSize) {
         java.util.List<SignatureInfo> result = new java.util.ArrayList<>();
 
-        String apkPath = getRealApkPath(context);
+        String apkPath = precomputedApkPath != null ? precomputedApkPath : getRealApkPath(context);
         Log.d(TAG, "Reading APK from: " + apkPath);
 
         if (apkPath == null) {
@@ -123,10 +133,10 @@ public class ApkSignatureReader {
         // CRITICAL: LSPatch sigBypassLevel=2 hooks ALL Java file APIs!
         // File.length(), RandomAccessFile, FileInputStream, MappedByteBuffer, ParcelFileDescriptor
         // ALL are hooked! Only shell commands (using kernel syscalls) can bypass Java hooks.
-        
+
         // Step 1: Get real file size via shell (bypasses Java hooks)
-        long shellSize = getRealFileSizeFromShell(apkPath);
-        Log.i(TAG, "Real APK size from shell ls: " + shellSize);
+        long shellSize = precomputedFileSize > 0 ? precomputedFileSize : getRealFileSizeFromShell(apkPath);
+        Log.i(TAG, "Real APK size from shell stat: " + shellSize);
         
         // Step 2: Get Java file size (may be hooked)
         File apkFile = new File(apkPath);
@@ -393,41 +403,33 @@ public class ApkSignatureReader {
             );
             pb.redirectErrorStream(false);
             Process process = pb.start();
-            
+
             java.io.BufferedReader reader = new java.io.BufferedReader(
                 new java.io.InputStreamReader(process.getInputStream()));
-            
+
             StringBuilder base64Builder = new StringBuilder();
             String line;
             while ((line = reader.readLine()) != null) {
                 base64Builder.append(line);
             }
             reader.close();
-            
-            // 读取错误输出用于调试
-            java.io.BufferedReader errorReader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(process.getErrorStream()));
-            StringBuilder errorBuilder = new StringBuilder();
-            String errorLine;
-            while ((errorLine = errorReader.readLine()) != null) {
-                errorBuilder.append(errorLine);
-            }
-            errorReader.close();
-            
+
+            // dd的stderr（如 "X+0 records in/out"）不需要读取，已用2>/dev/null抑制
+
             process.waitFor();
             int exitCode = process.exitValue();
-            
+
             if (exitCode != 0) {
-                Log.e(TAG, "dd command failed with exit code " + exitCode + ": " + errorBuilder.toString());
+                Log.e(TAG, "dd command failed with exit code " + exitCode);
                 return null;
             }
-            
+
             if (base64Builder.length() == 0) {
                 Log.e(TAG, "No output from dd command");
                 return null;
             }
-            
-            // 解码base64
+
+            // 解码base64得到原始二进制数据
             String base64Data = base64Builder.toString().trim();
             byte[] data = android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT);
             Log.d(TAG, "Read " + data.length + " bytes via shell dd from offset " + offset);
@@ -466,13 +468,17 @@ public class ApkSignatureReader {
             return false;
         }
         
-        // 检查危险字符
-        String dangerousChars = "'$|;&`\\n\\r";
-        for (char c : dangerousChars.toCharArray()) {
+        // 检查危险字符：'$, |, ;, &, `, 换行, 回车
+        for (char c : "'$|;&`".toCharArray()) {
             if (path.indexOf(c) >= 0) {
                 Log.e(TAG, "Path contains dangerous char '" + c + "': " + path);
                 return false;
             }
+        }
+        // 检查换行符和回车符（真实控制字符）
+        if (path.indexOf('\n') >= 0 || path.indexOf('\r') >= 0) {
+            Log.e(TAG, "Path contains newline/CR character: " + path);
+            return false;
         }
         
         // 检查路径遍历
@@ -587,9 +593,23 @@ public class ApkSignatureReader {
             int eocdSearchSize = 65557 + 22;
             long readStart = Math.max(0, realSize - eocdSearchSize);
 
-            // 跳转到读取位置
-            long skipped = fis.skip(readStart);
-            Log.d(TAG, "Skipped " + skipped + " bytes to position " + readStart);
+            // 跳转到读取位置 - 使用FileChannel.position()而非skip()
+            // FileInputStream.skip()不保证跳够请求的字节数，FileChannel.position()是精确定位
+            java.nio.channels.FileChannel channel = fis.getChannel();
+            if (channel != null) {
+                channel.position(readStart);
+                Log.d(TAG, "Seeked to position " + readStart + " via FileChannel.position()");
+            } else {
+                // Fallback: use skip() if channel is unavailable (shouldn't happen)
+                long skipped = 0;
+                while (skipped < readStart) {
+                    long remaining = readStart - skipped;
+                    long n = fis.skip(remaining);
+                    if (n <= 0) break;
+                    skipped += n;
+                }
+                Log.d(TAG, "Skipped " + skipped + " bytes to position " + readStart + " (fallback)");
+            }
 
             // 读取末尾数据
             int readSize = (int)(realSize - readStart);
@@ -1025,9 +1045,35 @@ public class ApkSignatureReader {
     /**
      * 使用shell命令获取真实文件大小（绕过Java Hook）
      * LSPatch Hook了File.length()和RandomAccessFile.length()
-     * 但shell 'ls -l'使用内核syscall，无法被Java层Hook
+     * 但shell使用内核syscall，无法被Java层Hook
+     * 优先使用stat，fallback到ls -l解析
      */
     private static long getRealFileSizeFromShell(String filePath) {
+        // 方法1: 优先使用 'stat -c %s'（更可靠）
+        try {
+            Process process = Runtime.getRuntime().exec(new String[]{"stat", "-c", "%s", filePath});
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(process.getInputStream()));
+            String line = reader.readLine();
+            reader.close();
+            process.waitFor();
+
+            if (line != null) {
+                try {
+                    long size = Long.parseLong(line.trim());
+                    if (size > 0) {
+                        Log.d(TAG, "Parsed file size from stat: " + size);
+                        return size;
+                    }
+                } catch (NumberFormatException e) {
+                    Log.d(TAG, "stat output parse failed: " + line + ", falling back to ls -l");
+                }
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "stat command failed, falling back to ls -l: " + e.getMessage());
+        }
+
+        // 方法2: fallback到 'ls -l' 解析
         try {
             Process process = Runtime.getRuntime().exec(new String[]{"ls", "-l", filePath});
             java.io.BufferedReader reader = new java.io.BufferedReader(
@@ -1037,31 +1083,29 @@ public class ApkSignatureReader {
             process.waitFor();
 
             if (line != null) {
-                // Parse ls output: "-rw-r--r-- 1 user group SIZE DATE TIME NAME"
                 String[] parts = line.trim().split("\\s+");
-                if (parts.length >= 5) {
-                    // Size is typically at index 4
-                    for (int i = 4; i < parts.length - 3; i++) {
-                        try {
-                            long size = Long.parseLong(parts[i]);
-                            if (size > 0) {
-                                Log.d(TAG, "Parsed file size from ls: " + size);
-                                return size;
-                            }
-                        } catch (NumberFormatException ignored) {}
-                    }
+                // ls -l output: permissions links owner group size date time name
+                for (int i = 4; i < parts.length - 3; i++) {
+                    try {
+                        long size = Long.parseLong(parts[i]);
+                        if (size > 0) {
+                            Log.d(TAG, "Parsed file size from ls -l: " + size);
+                            return size;
+                        }
+                    } catch (NumberFormatException ignored) {}
                 }
             }
         } catch (Exception e) {
-            Log.e(TAG, "Failed to get file size from shell", e);
+            Log.e(TAG, "Failed to get file size from shell ls -l", e);
         }
         return 0;
     }
 
     /**
      * 获取真实APK路径，绕过NPatch/LSPatch Hook
+     * Public: exposed for sharing with MainActivity/PatchDetector to avoid redundant lookups
      */
-    private static String getRealApkPath(Context context) {
+    public static String getRealApkPath(Context context) {
         // 方法1: 从/proc/self/maps获取真实路径
         String realPath = getRealApkPathFromProcMaps();
         if (realPath != null && !realPath.contains("/cache/npatch/") && !realPath.contains("/cache/lspatch/")) {
@@ -1071,7 +1115,7 @@ public class ApkSignatureReader {
 
         // 方法2: 使用pm path命令
         try {
-            Process process = Runtime.getRuntime().exec("pm path " + context.getPackageName());
+            Process process = Runtime.getRuntime().exec(new String[]{"pm", "path", context.getPackageName()});
             java.io.BufferedReader reader = new java.io.BufferedReader(
                 new java.io.InputStreamReader(process.getInputStream()));
             String line = reader.readLine();
@@ -1491,12 +1535,16 @@ public class ApkSignatureReader {
         return bytesToHex(hash);
     }
 
+    private static final char[] HEX_ARRAY = "0123456789abcdef".toCharArray();
+
     private static String bytesToHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder();
-        for (byte b : bytes) {
-            sb.append(String.format("%02x", b));
+        char[] hexChars = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            hexChars[i * 2] = HEX_ARRAY[v >>> 4];
+            hexChars[i * 2 + 1] = HEX_ARRAY[v & 0x0F];
         }
-        return sb.toString();
+        return new String(hexChars);
     }
 
     private static SignatureInfo parseSignature(byte[] signatureBytes) {
