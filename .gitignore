@@ -16,3 +16,7 @@ screen*.png
 # OS
 .DS_Store
 Thumbs.db
+
+# Claude Code local files (not for GitHub)
+CLAUDE.md
+.claude/
