@@ -165,75 +165,87 @@ public class PatchDetector {
 
     /**
      * Direct read APK file to detect patching (bypasses ZipFile hooks)
-     * Similar approach to reading APK signature from V2 block
-     * @param apkPath Path to the APK file
-     * @param result Detection result to populate
-     * @param realFileSize The REAL APK size obtained from shell stat (bypasses Java hooks)
+     * Optimization: Parse CD once, reuse for all file lookups.
+     * Skip reading large files (origin.apk) — existence check is enough.
+     * Short-circuit: stop Npatch checks once LSPatch is confirmed.
      */
     private static void detectPatchingByDirectRead(String apkPath, DetectionResult result, long realFileSize) {
         try {
-            // First check for LSPatch config.json
-            byte[] lspatchConfig = extractFileFromZip(apkPath, "assets/lspatch/config.json", realFileSize);
-            if (lspatchConfig != null) {
-                result.isLSPatched = true;
-                result.detectedIndicators.add("LSPatch config found (direct read)");
-                Log.i(TAG, "LSPatch config found via direct read!");
+            // Parse Central Directory once — reused for all file lookups
+            ZipCatalog catalog = parseZipCatalog(apkPath, realFileSize);
+            if (catalog == null) {
+                Log.e(TAG, "Failed to parse ZIP catalog");
+                return;
+            }
 
-                String configStr = new String(lspatchConfig, "UTF-8");
-                result.lspatchConfig = configStr;
+            // Check LSPatch files
+            boolean lspConfigFound = catalog.findFile("assets/lspatch/config.json");
+            boolean lspLoaderFound = catalog.findFile("assets/lspatch/loader.dex");
+            boolean lspOriginFound = catalog.findFile("assets/lspatch/origin.apk");
 
-                // Parse original signature
-                try {
-                    JSONObject json = new JSONObject(configStr);
-                    if (json.has("originalSignature")) {
-                        result.originalSignatureFromConfig = json.getString("originalSignature");
-                        result.detectedIndicators.add("Original signature found in LSPatch config");
-                        parseOriginalSignature(result);
+            if (lspConfigFound) {
+                // Only read config.json content (small, needed for signature parsing)
+                byte[] lspatchConfig = catalog.readFile("assets/lspatch/config.json");
+                if (lspatchConfig != null) {
+                    result.isLSPatched = true;
+                    result.lspatchConfig = new String(lspatchConfig, "UTF-8");
+                    result.detectedIndicators.add("LSPatch config found (direct read)");
+                    Log.i(TAG, "LSPatch config found via direct read!");
+
+                    try {
+                        JSONObject json = new JSONObject(result.lspatchConfig);
+                        if (json.has("originalSignature")) {
+                            result.originalSignatureFromConfig = json.getString("originalSignature");
+                            result.detectedIndicators.add("Original signature found in LSPatch config");
+                            parseOriginalSignature(result);
+                        }
+                    } catch (Exception e) {
+                        Log.e(TAG, "Error parsing LSPatch config", e);
                     }
-                } catch (Exception e) {
-                    Log.e(TAG, "Error parsing LSPatch config", e);
                 }
             }
 
-            // Check for LSPatch loader.dex
-            byte[] loader = extractFileFromZip(apkPath, "assets/lspatch/loader.dex", realFileSize);
-            if (loader != null) {
+            if (lspLoaderFound) {
                 result.detectedIndicators.add("LSPatch loader.dex found (direct read)");
                 result.isLSPatched = true;
             }
 
-            // Check for LSPatch origin.apk
-            byte[] origin = extractFileFromZip(apkPath, "assets/lspatch/origin.apk", realFileSize);
-            if (origin != null) {
+            if (lspOriginFound) {
+                // Just confirm existence — no need to read 5.6MB+ of origin.apk
                 result.detectedIndicators.add("LSPatch origin.apk found (direct read)");
                 result.isLSPatched = true;
             }
 
-            // Check for Npatch config.json
-            byte[] npatchConfig = extractFileFromZip(apkPath, "assets/npatch/config.json", realFileSize);
-            if (npatchConfig != null) {
-                result.isNPatched = true;
-                result.detectedIndicators.add("Npatch config found (direct read)");
-                Log.i(TAG, "Npatch config found via direct read!");
+            // LSPatch confirmed — skip Npatch checks (a patched APK is either LSPatch OR Npatch)
+            if (result.isLSPatched) {
+                Log.i(TAG, "LSPatch confirmed, skipping Npatch checks");
+                Log.i(TAG, "Detection result: LSPatch=true, Npatch=false");
+                return;
+            }
 
-                String configStr = new String(npatchConfig, "UTF-8");
-                result.npatchConfig = configStr;
+            // Check Npatch files only if LSPatch not detected
+            if (catalog.findFile("assets/npatch/config.json")) {
+                byte[] npatchConfig = catalog.readFile("assets/npatch/config.json");
+                if (npatchConfig != null) {
+                    result.isNPatched = true;
+                    result.npatchConfig = new String(npatchConfig, "UTF-8");
+                    result.detectedIndicators.add("Npatch config found (direct read)");
+                    Log.i(TAG, "Npatch config found via direct read!");
 
-                try {
-                    JSONObject json = new JSONObject(configStr);
-                    if (json.has("originalSignature")) {
-                        result.originalSignatureFromConfig = json.getString("originalSignature");
-                        result.detectedIndicators.add("Original signature found in Npatch config");
-                        parseOriginalSignature(result);
+                    try {
+                        JSONObject json = new JSONObject(result.npatchConfig);
+                        if (json.has("originalSignature")) {
+                            result.originalSignatureFromConfig = json.getString("originalSignature");
+                            result.detectedIndicators.add("Original signature found in Npatch config");
+                            parseOriginalSignature(result);
+                        }
+                    } catch (Exception e) {
+                        Log.e(TAG, "Error parsing Npatch config", e);
                     }
-                } catch (Exception e) {
-                    Log.e(TAG, "Error parsing Npatch config", e);
                 }
             }
 
-            // Check for Npatch loader.dex
-            byte[] npatchLoader = extractFileFromZip(apkPath, "assets/npatch/loader.dex", realFileSize);
-            if (npatchLoader != null) {
+            if (catalog.findFile("assets/npatch/loader.dex")) {
                 result.detectedIndicators.add("Npatch loader.dex found (direct read)");
                 result.isNPatched = true;
             }
@@ -242,7 +254,6 @@ public class PatchDetector {
 
         } catch (Exception e) {
             Log.e(TAG, "Error in direct read detection", e);
-            // Fallback to ZipFile method
             try (ZipFile zipFile = new ZipFile(apkPath)) {
                 checkLSPatch(zipFile, result);
                 checkNpatch(zipFile, result);
@@ -253,201 +264,181 @@ public class PatchDetector {
     }
 
     /**
-     * Extract a file from ZIP using shell-based raw file reading (bypasses all Java hooks)
-     * LSPatch sigBypassLevel=2 hooks RAF, ZipFile, FileInputStream, etc.
-     * Shell dd uses kernel syscalls that cannot be hooked from Java.
-     * @param apkPath Path to the APK file
-     * @param fileName Target file path within the ZIP
-     * @param realFileSize The REAL file size from shell stat (bypasses Java hooks)
+     * Pre-parsed ZIP catalog — CD parsed once, then reused for existence checks and file reads.
      */
-    private static byte[] extractFileFromZip(String apkPath, String fileName, long realFileSize) {
-        try {
-            Log.d(TAG, "Extracting " + fileName + " from APK via shell dd, real size: " + realFileSize);
+    private static class ZipCatalog {
+        private final byte[] cdData;
+        private final String apkPath;
 
-            if (realFileSize <= 0) {
-                Log.e(TAG, "Invalid file size for shell extract");
-                return null;
+        // Parsed entry metadata (lazily resolved)
+        private final java.util.Map<String, ZipEntryInfo> entries = new java.util.HashMap<>();
+
+        private static class ZipEntryInfo {
+            int compression;
+            long compressedSize;
+            int nameLen, extraLen;
+            long localHeaderOffset;
+        }
+
+        ZipCatalog(String apkPath, byte[] cdData) {
+            this.apkPath = apkPath;
+            this.cdData = cdData;
+        }
+
+        /**
+         * Quick existence check — no file data read.
+         */
+        boolean findFile(String fileName) {
+            if (entries.containsKey(fileName)) return true;
+            return getEntryInfo(fileName, false) != null;
+        }
+
+        /**
+         * Read file content — only call for small files (config.json, loader.dex).
+         */
+        byte[] readFile(String fileName) {
+            ZipEntryInfo info = getEntryInfo(fileName, true);
+            if (info == null) return null;
+
+            try {
+                long dataOffset = info.localHeaderOffset + 30 + info.nameLen + info.extraLen;
+                byte[] data = readBytesViaShellForCatalog(apkPath, dataOffset, (int) info.compressedSize);
+                if (data == null) return null;
+
+                if (info.compression == 8) { // DEFLATE
+                    java.util.zip.Inflater inflater = new java.util.zip.Inflater(true);
+                    inflater.setInput(data);
+                    java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                    byte[] outBuffer = new byte[4096];
+                    while (!inflater.finished()) {
+                        int count = inflater.inflate(outBuffer);
+                        baos.write(outBuffer, 0, count);
+                    }
+                    inflater.end();
+                    return baos.toByteArray();
+                } else if (info.compression == 0) { // STORED
+                    return data;
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Error reading " + fileName, e);
+            }
+            return null;
+        }
+
+        /**
+         * Parse CD entry for the given filename. Caches result.
+         */
+        private ZipEntryInfo getEntryInfo(String fileName, boolean cache) {
+            // Check cache first
+            if (entries.containsKey(fileName)) {
+                ZipEntryInfo cached = entries.get(fileName);
+                if (cached == null) return null; // previously not found
+                return cached;
             }
 
-            // Find End of Central Directory (EOCD) via shell read
-            // EOCD signature: 0x06054b50 (little-endian: 50 4B 05 06)
-            long eocdOffset = -1;
-            int eocdLocalOffset = -1;
+            // Parse CD
+            long pos = 0;
+            long cdEnd = cdData.length;
+            while (pos < cdEnd - 46) {
+                long sig = readUInt32LE(cdData, (int) pos);
+                if (sig != 0x02014b50L) break;
 
-            // Read the tail of the file (max EOCD search range + EOCD minimum size)
+                int nameLen = readUInt16LE(cdData, (int) pos + 28);
+                int extraLen = readUInt16LE(cdData, (int) pos + 30);
+                int commentLen = readUInt16LE(cdData, (int) pos + 32);
+
+                if (pos + 46 + nameLen > cdData.length) break;
+
+                byte[] nameBytes = new byte[nameLen];
+                System.arraycopy(cdData, (int) pos + 46, nameBytes, 0, nameLen);
+                String name;
+                try {
+                    name = new String(nameBytes, "UTF-8");
+                } catch (java.io.UnsupportedEncodingException e) {
+                    name = new String(nameBytes);
+                }
+
+                if (name.equals(fileName)) {
+                    ZipEntryInfo info = new ZipEntryInfo();
+                    info.compression = readUInt16LE(cdData, (int) pos + 10);
+                    info.compressedSize = readUInt32LE(cdData, (int) pos + 20);
+                    info.nameLen = nameLen;
+                    info.extraLen = extraLen;
+                    info.localHeaderOffset = readUInt32LE(cdData, (int) pos + 42);
+
+                    if (cache) entries.put(fileName, info);
+                    return info;
+                }
+
+                pos += 46 + nameLen + extraLen + commentLen;
+            }
+
+            if (cache) entries.put(fileName, null);
+            return null;
+        }
+    }
+
+    /**
+     * Parse the ZIP Central Directory once from the APK file.
+     * Returns a ZipCatalog that can be reused for multiple file lookups.
+     */
+    private static ZipCatalog parseZipCatalog(String apkPath, long realFileSize) {
+        try {
+            // 1. Read tail to find EOCD
             int eocdSearchRange = 65557 + 22;
             long readStart = Math.max(0, realFileSize - eocdSearchRange);
             int readLength = (int)(realFileSize - readStart);
 
-            byte[] tailData = readBytesViaShell(apkPath, readStart, readLength);
-            if (tailData == null || tailData.length < 22) {
-                Log.e(TAG, "Failed to read APK tail via shell");
-                return null;
-            }
+            byte[] tailData = readBytesViaShellForCatalog(apkPath, readStart, readLength);
+            if (tailData == null || tailData.length < 22) return null;
 
-            // Search for EOCD signature in the tail data
+            long eocdOffset = -1;
             for (int i = tailData.length - 22; i >= 0; i--) {
                 if (tailData[i] == 0x50 && tailData[i+1] == 0x4b &&
                     tailData[i+2] == 0x05 && tailData[i+3] == 0x06) {
                     eocdOffset = readStart + i;
-                    eocdLocalOffset = i;
-                    Log.d(TAG, "Found EOCD at offset: " + eocdOffset);
                     break;
                 }
             }
+            if (eocdOffset < 0) return null;
 
-            if (eocdOffset < 0) {
-                Log.e(TAG, "EOCD not found in APK");
-                return null;
-            }
+            Log.d(TAG, "Catalog: EOCD at " + eocdOffset);
 
-            // Read Central Directory offset and size from EOCD via separate shell read
-            // EOCD format (minimum 22 bytes):
-            //   0-3:   signature (0x06054b50)
-            //   4-5:   disk number
-            //   6-7:   disk with central directory
-            //   8-9:   entries on this disk
-            //   10-11: total entries
-            //   12-15: central directory size
-            //   16-19: central directory file offset
-            //   20-21: comment length
-            // Read 24 bytes to safely read both CD offset and size
-            byte[] eocdFull = readBytesViaShell(apkPath, eocdOffset, 24);
-            if (eocdFull == null || eocdFull.length < 20) {
-                Log.e(TAG, "Failed to read full EOCD, got " + (eocdFull == null ? 0 : eocdFull.length) + " bytes");
-                return null;
-            }
-            long cdSize = eocdFull.length >= 16 ? readUInt32LE(eocdFull, 12) : 0;
-            long cdOffset = eocdFull.length >= 20 ? readUInt32LE(eocdFull, 16) : 0;
+            // 2. Read CD offset/size from EOCD
+            byte[] eocdFull = readBytesViaShellForCatalog(apkPath, eocdOffset, 24);
+            if (eocdFull == null || eocdFull.length < 20) return null;
 
-            Log.d(TAG, "CD offset: " + cdOffset + ", size: " + cdSize + " (got " + eocdFull.length + " EOCD bytes)");
+            long cdSize = readUInt32LE(eocdFull, 12);
+            long cdOffset = readUInt32LE(eocdFull, 16);
 
-            // Read entire Central Directory via shell
-            if (cdSize <= 0 || cdSize > 10000000) {
-                Log.e(TAG, "Invalid CD size: " + cdSize);
-                return null;
-            }
+            if (cdSize <= 0 || cdSize > 10000000) return null;
+            Log.d(TAG, "Catalog: CD offset=" + cdOffset + ", size=" + cdSize);
 
-            byte[] cdData = readBytesViaShell(apkPath, cdOffset, (int) cdSize);
-            if (cdData == null) {
-                Log.e(TAG, "Failed to read Central Directory via shell");
-                return null;
-            }
-            Log.d(TAG, "Read " + cdData.length + " bytes of Central Directory");
+            // 3. Read entire Central Directory
+            byte[] cdData = readBytesViaShellForCatalog(apkPath, cdOffset, (int) cdSize);
+            if (cdData == null) return null;
 
-            // Parse Central Directory entries from memory
-            long pos = 0;
-            long cdEnd = cdSize;
-
-            while (pos < cdEnd - 46) {
-                // Check Central Directory entry signature (0x02014b50)
-                long sig = readUInt32LE(cdData, (int) pos);
-                if (sig != 0x02014b50L) {
-                    Log.d(TAG, "Invalid CD signature at " + pos + ": " + Long.toHexString(sig));
-                    break;
-                }
-
-                // Read fields from CD entry
-                int nameLen = readUInt16LE(cdData, (int) pos + 28);
-                int extraLen = readUInt16LE(cdData, (int) pos + 30);
-                int commentLen = readUInt16LE(cdData, (int) pos + 32);
-                int compression = readUInt16LE(cdData, (int) pos + 10);
-                long compressedSize = readUInt32LE(cdData, (int) pos + 20);
-                long uncompressedSize = readUInt32LE(cdData, (int) pos + 24);
-                long localHeaderOffset = readUInt32LE(cdData, (int) pos + 42);
-
-                // Read filename from CD entry
-                if (pos + 46 + nameLen > cdData.length) {
-                    Log.e(TAG, "CD entry name out of bounds");
-                    break;
-                }
-                byte[] nameBytes = new byte[nameLen];
-                System.arraycopy(cdData, (int) pos + 46, nameBytes, 0, nameLen);
-                String name = new String(nameBytes, "UTF-8");
-
-                // Check if this is our target file
-                if (name.equals(fileName)) {
-                    Log.i(TAG, "Found target file: " + name + " at local offset: " + localHeaderOffset);
-
-                    // Read local file header via shell
-                    byte[] localHeader = readBytesViaShell(apkPath, localHeaderOffset, 30);
-                    if (localHeader == null || localHeader.length < 30) {
-                        Log.e(TAG, "Failed to read local header");
-                        return null;
-                    }
-
-                    long localSig = readUInt32LE(localHeader, 0);
-                    if (localSig != 0x04034b50L) {
-                        Log.e(TAG, "Invalid local header signature: " + Long.toHexString(localSig));
-                        return null;
-                    }
-
-                    int localCompression = readUInt16LE(localHeader, 8);
-                    long localCompressedSize = readUInt32LE(localHeader, 20);
-                    int localNameLen = readUInt16LE(localHeader, 26);
-                    int localExtraLen = readUInt16LE(localHeader, 28);
-
-                    long dataSize = localCompressedSize > 0 ? localCompressedSize : compressedSize;
-
-                    Log.d(TAG, "File compression: " + localCompression + ", size: " + dataSize);
-
-                    if (dataSize <= 0 || dataSize > 10000000) {
-                        Log.e(TAG, "Invalid data size: " + dataSize);
-                        return null;
-                    }
-
-                    // Read file data via shell
-                    long dataOffset = localHeaderOffset + 30 + localNameLen + localExtraLen;
-                    byte[] data = readBytesViaShell(apkPath, dataOffset, (int) dataSize);
-                    if (data == null) {
-                        Log.e(TAG, "Failed to read file data via shell");
-                        return null;
-                    }
-
-                    // Decompress if needed
-                    if (localCompression == 8) { // DEFLATE
-                        java.util.zip.Inflater inflater = new java.util.zip.Inflater(true);
-                        inflater.setInput(data);
-                        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
-                        byte[] outBuffer = new byte[4096];
-                        while (!inflater.finished()) {
-                            int count = inflater.inflate(outBuffer);
-                            baos.write(outBuffer, 0, count);
-                        }
-                        inflater.end();
-                        Log.i(TAG, "Decompressed " + fileName + " from " + dataSize + " to " + baos.size() + " bytes");
-                        return baos.toByteArray();
-                    } else if (localCompression == 0) { // STORED
-                        Log.i(TAG, "Read " + fileName + " directly, size: " + dataSize);
-                        return data;
-                    }
-                }
-
-                // Move to next CD entry
-                pos += 46 + nameLen + extraLen + commentLen;
-            }
+            Log.d(TAG, "Catalog: Read " + cdData.length + " bytes of CD");
+            return new ZipCatalog(apkPath, cdData);
 
         } catch (Exception e) {
-            Log.e(TAG, "Error extracting " + fileName, e);
+            Log.e(TAG, "Error parsing ZIP catalog", e);
+            return null;
         }
-        return null;
     }
 
     /**
-     * Read bytes from a file using shell dd command (bypasses all Java file hooks)
-     * LSPatch sigBypassLevel=2 hooks all Java file APIs but cannot hook shell commands
-     * Uses base64 pipe to safely transfer binary data
+     * Shell-based byte reader for catalog operations.
+     * Uses dd + base64 to bypass all Java file hooks.
      */
-    private static byte[] readBytesViaShell(String filePath, long offset, int count) {
+    private static byte[] readBytesViaShellForCatalog(String filePath, long offset, int count) {
         try {
             if (offset < 0 || count <= 0 || count > 10000000) {
                 Log.e(TAG, "Invalid offset/count: offset=" + offset + ", count=" + count);
                 return null;
             }
 
-            // Escape single quotes in file path for safety
             String safePath = filePath.replace("'", "'\\''");
-
             ProcessBuilder pb = new ProcessBuilder(
                 "sh", "-c",
                 "dd if='" + safePath + "' bs=1 skip=" + offset + " count=" + count + " 2>/dev/null | base64"
@@ -465,30 +456,20 @@ public class PatchDetector {
             reader.close();
             process.waitFor();
 
-            if (process.exitValue() != 0) {
-                Log.e(TAG, "dd command failed");
-                return null;
-            }
+            if (process.exitValue() != 0) return null;
 
             String base64Data = base64Builder.toString().trim();
-            if (base64Data.isEmpty()) {
-                Log.e(TAG, "No output from dd command");
-                return null;
-            }
+            if (base64Data.isEmpty()) return null;
 
-            byte[] data = android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT);
-            Log.d(TAG, "Read " + data.length + " bytes via shell dd from offset " + offset);
-            return data;
-
+            return android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT);
         } catch (Exception e) {
-            Log.e(TAG, "Error reading bytes via shell dd", e);
+            Log.e(TAG, "Error reading bytes via shell", e);
             return null;
         }
     }
 
-    /**
-     * Read 4-byte little-endian unsigned int from byte array
-     */
+    // --- Utility methods for byte parsing ---
+
     private static long readUInt32LE(byte[] data, int offset) {
         return (data[offset] & 0xFFL) |
                ((data[offset + 1] & 0xFFL) << 8) |
