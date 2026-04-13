@@ -292,29 +292,33 @@ public class ApkSignatureReader {
                 return null;
             }
             
-            // Step 4: 读取APK Signing Block Magic (CD - 16)
-            byte[] magic = readBytesViaShell(apkPath, cdOffset - 16, 16);
-            if (magic == null || !Arrays.equals(magic, APK_SIG_BLOCK_MAGIC)) {
-                Log.e(TAG, "APK Signing Block magic mismatch");
+            // Step 4: 读取Block Size和Magic (一次shell调用)
+            // 从 cdOffset-24 读取 32 字节: [blockSize(8)][magic(16)][reserved(8)]
+            byte[] sigBlockHeader = readBytesViaShell(apkPath, cdOffset - 24, 32);
+            if (sigBlockHeader == null || sigBlockHeader.length < 32) {
+                Log.e(TAG, "Failed to read signature block header");
                 return null;
             }
-            Log.d(TAG, "Found APK Signing Block magic via shell");
-            
-            // Step 5: 读取Block Size (CD - 24)
-            byte[] blockSizeBytes = readBytesViaShell(apkPath, cdOffset - 24, 8);
-            if (blockSizeBytes == null) {
-                Log.e(TAG, "Failed to read block size");
-                return null;
-            }
-            long blockSize = readUInt64LE(blockSizeBytes, 0);
+
+            // blockSize在bytes 0-7 (little-endian)
+            long blockSize = readUInt64LE(sigBlockHeader, 0);
             Log.d(TAG, "Block size: " + blockSize);
-            
+
             if (blockSize <= 0 || blockSize > cdOffset) {
                 Log.e(TAG, "Invalid block size: " + blockSize);
                 return null;
             }
-            
-            // Step 6: 读取整个签名块
+
+            // Magic在bytes 8-23
+            byte[] magic = new byte[16];
+            System.arraycopy(sigBlockHeader, 8, magic, 0, 16);
+            if (!Arrays.equals(magic, APK_SIG_BLOCK_MAGIC)) {
+                Log.e(TAG, "APK Signing Block magic mismatch");
+                return null;
+            }
+            Log.d(TAG, "Found APK Signing Block magic via shell");
+
+            // Step 5: 读取完整签名块数据
             long blockStart = cdOffset - blockSize - 8;
             byte[] sigBlock = readBytesViaShell(apkPath, blockStart, (int)(blockSize + 8));
             if (sigBlock == null || sigBlock.length < 20) {
@@ -1341,15 +1345,32 @@ public class ApkSignatureReader {
     }
 
     private static String computeSha256Hash(byte[] data) throws Exception {
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        MessageDigest md = SHA256_DIGEST.get();
+        md.reset();
         byte[] hash = md.digest(data);
         return bytesToHex(hash);
     }
 
     private static final char[] HEX_ARRAY = "0123456789abcdef".toCharArray();
+    // ThreadLocal buffer for bytesToHex to avoid repeated allocation
+    private static final ThreadLocal<char[]> HEX_BUFFER = ThreadLocal.withInitial(() -> new char[8192]);
+    // ThreadLocal MessageDigest instances for reuse
+    private static final ThreadLocal<MessageDigest> SHA256_DIGEST = ThreadLocal.withInitial(() -> {
+        try { return MessageDigest.getInstance("SHA-256"); } catch (Exception e) { return null; }
+    });
+    private static final ThreadLocal<MessageDigest> SHA1_DIGEST = ThreadLocal.withInitial(() -> {
+        try { return MessageDigest.getInstance("SHA-1"); } catch (Exception e) { return null; }
+    });
+    private static final ThreadLocal<MessageDigest> MD5_DIGEST = ThreadLocal.withInitial(() -> {
+        try { return MessageDigest.getInstance("MD5"); } catch (Exception e) { return null; }
+    });
 
     private static String bytesToHex(byte[] bytes) {
-        char[] hexChars = new char[bytes.length * 2];
+        char[] hexChars = HEX_BUFFER.get();
+        if (hexChars.length < bytes.length * 2) {
+            hexChars = new char[bytes.length * 2];
+            HEX_BUFFER.set(hexChars);
+        }
         for (int i = 0; i < bytes.length; i++) {
             int v = bytes[i] & 0xFF;
             hexChars[i * 2] = HEX_ARRAY[v >>> 4];
@@ -1367,9 +1388,19 @@ public class ApkSignatureReader {
 
             SignatureInfo info = new SignatureInfo();
             byte[] encoded = cert.getEncoded();
-            info.sha256 = bytesToHex(MessageDigest.getInstance("SHA-256").digest(encoded));
-            info.sha1 = bytesToHex(MessageDigest.getInstance("SHA-1").digest(encoded));
-            info.md5 = bytesToHex(MessageDigest.getInstance("MD5").digest(encoded));
+
+            MessageDigest sha256 = SHA256_DIGEST.get();
+            sha256.reset();
+            info.sha256 = bytesToHex(sha256.digest(encoded));
+
+            MessageDigest sha1 = SHA1_DIGEST.get();
+            sha1.reset();
+            info.sha1 = bytesToHex(sha1.digest(encoded));
+
+            MessageDigest md5 = MD5_DIGEST.get();
+            md5.reset();
+            info.md5 = bytesToHex(md5.digest(encoded));
+
             info.subject = cert.getSubjectX500Principal().getName();
             info.issuer = cert.getIssuerX500Principal().getName();
             info.serialNumber = cert.getSerialNumber().toString(16).toUpperCase();
